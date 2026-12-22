@@ -168,6 +168,55 @@
             <button type="button" class="plx-ico-help-tip-20" [plxTooltip]="go_environment_tip" (click)="copyContent(go_environment_content)"></button>
         </div>
 
+        <!-- AI 强化扫描区块 -->
+        <div class="task_block">
+            <div class="name">是否使用AI强化扫描</div>
+            <div class="content">
+                <label style="font-size: 13px;">
+                    <input
+                      type="radio"
+                      class="plx-radio"
+                      formControlName="enhancedScan"
+                      name="enhancedScan"
+                      value="yes"
+                      [checked]="uploadForm.get('enhancedScan')?.value === 'yes'"
+                    >
+                    <div class="radio-substitute"></div>
+                    <span>是</span>
+                </label>
+                <label style="font-size: 13px; margin-left: 20px;">
+                    <input
+                      type="radio"
+                      class="plx-radio"
+                      formControlName="enhancedScan"
+                      name="enhancedScan"
+                      value="no"
+                      [checked]="uploadForm.get('enhancedScan')?.value === 'no'"
+                    >
+                    <div class="radio-substitute"></div>
+                    <span>否</span>
+                </label>
+                <label style="font-size: 12px; margin-left: 20px; color: gray;">
+                    <span>注：扫描完成后自动运行 AI 强化扫描</span>
+                </label>
+            </div>
+        </div>
+        <!-- 强化扫描模型选择（enhancedScan==yes 时显示） -->
+        <div *ngIf="uploadForm.value.enhancedScan == 'yes'" class="task_block">
+            <div class="name"><span style="color: red; line-height: 40px;">*</span>强化扫描模型</div>
+            <div class="content">
+                <plx-select
+                    class="enh-model-select"
+                    title="AI强化扫描使用的 AI 模型"
+                    placeholder="选择模型"
+                    [(ngModel)]="selectedModel"
+                    [ngModelOptions]="{standalone: true}"
+                    [options]="modelOptions"
+                    (ngModelChange)="onModelChange($event)">
+                </plx-select>
+            </div>
+        </div>
+
         <div class="task_block">
             <div class="name"></div>
             <div class="content">
@@ -178,6 +227,50 @@
 
     </form>
 </div>
+
+<!-- AI 强化扫描中央悬浮提示：勾选强化扫描提交后留在本页跟踪。
+     扫描进行中（starting/running）不可关闭——直到结束自动跳转任务页；
+     done/err 时显示关闭按钮（err 留在本页重试时允许收起提示）。 -->
+<div class="enh-scan-float" *ngIf="showEnhFloat && (enhScanState == 'starting' || enhScanState == 'running' || enhScanState == 'done' || enhScanState == 'err')">
+    <div class="enh-scan-float-card"
+         [class.done]="enhScanState == 'done'" [class.err]="enhScanState == 'err'">
+        <div class="enh-scan-float-body">
+            <div *ngIf="enhScanState == 'starting' || enhScanState == 'running'" class="loading-spinner">
+                <div class="dot"></div>
+                <div class="dot"></div>
+                <div class="dot"></div>
+            </div>
+            <span *ngIf="enhScanState == 'done'" class="enh-scan-float-mark ok">✓</span>
+            <span *ngIf="enhScanState == 'err'" class="enh-scan-float-mark bad">✕</span>
+            <span class="enh-scan-float-text">{{ enhScanBannerText() }}</span>
+        </div>
+        <div class="enh-scan-float-actions">
+            <span class="enh-scan-link" (click)="toggleEnhDrawer()">{{ showEnhDrawer ? '收起建议' : '查看AI建议' }}</span>
+            <span *ngIf="enhScanState == 'err'" class="enh-scan-float-close" (click)="dismissEnhFloat()" title="关闭提示">✕</span>
+        </div>
+    </div>
+</div>
+
+<!-- 右侧「AI 建议」抽屉：结构/样式复用迁移页 ai-suggestions-panel -->
+<div class="enh-drawer" [class.open]="showEnhDrawer">
+    <div class="panel-header">
+        <h3 style="font-size: 16px;">AI 建议</h3>
+        <span *ngIf="enhLogStatusLabel()" class="enh-drawer-status" [class.err]="enhStatus === 3">{{ enhLogStatusLabel() }}</span>
+        <button type="button" class="plx-ico-close-16 plx-card-close" (click)="closeEnhDrawer()"></button>
+    </div>
+    <div #enhPanelContent class="panel-content" (scroll)="onEnhPanelScroll()">
+        <div #enhSuggestionMarkdown class="suggestion-content" markdown [data]="enhSuggestion || '（暂无输出，扫描启动后此处将实时显示 AI 分析内容）'"
+             (ready)="onEnhSuggestionRenderReady()"></div>
+        <div *ngIf="enhScanState == 'running'" class="ai-loading-container">
+            <div class="loading-spinner">
+                <div class="dot"></div>
+                <div class="dot"></div>
+                <div class="dot"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <ng-template #textLoadingTemp>
     <plx-loading [type]="'max'" [showInfo]="true" [info]="'正在处理中...'" [delay]="0" [percent]="loadingPercent"></plx-loading>
 </ng-template>

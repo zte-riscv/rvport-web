@@ -56,11 +56,6 @@
   background-color: #f1f1f1;
 }
 
-.task-header div {
-  margin-bottom: 8px;
-  font-size: 16px;
-}
-
 .task-paths {
   margin-top: 12px;
 }
@@ -68,45 +63,6 @@
 .task-report div {
   margin-top: 12px;
   font-size: 16px;
-}
-
-/* 项目迁移 / 一键迁移区域强化显示 */
-.migrate-action {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 16px !important;
-  padding: 12px 16px;
-  background: linear-gradient(90deg, #e6f7ff 0%, #f0f7ff 100%);
-  border: 1px solid #91d5ff;
-  border-radius: 8px;
-}
-
-.migrate-label {
-  cursor: help;
-  color: #0050b3;
-  font-weight: bold;
-  font-size: 18px;
-  letter-spacing: 0.5px;
-}
-
-.migrate-btn {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  height: auto !important;
-  line-height: 1.4 !important;
-  font-size: 17px !important;
-  font-weight: bold !important;
-  padding: 10px 28px !important;
-  border-radius: 6px !important;
-  box-shadow: 0 2px 8px rgba(24, 144, 255, 0.35);
-  transition: all 0.25s ease;
-}
-
-.migrate-btn:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(24, 144, 255, 0.5);
 }
 
 .section-title {
@@ -194,4 +150,299 @@
 
 .tab-title:hover:not(.active) {
   color: #40a9ff;
+}
+
+/* ═══ 任务 banner（对齐原项目最新版：蓝底横幅 + 白色进入一键迁移按钮）═══ */
+.task-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin: -16px -16px 12px;
+  padding: 14px 20px;
+  background: #2c89e6;
+  border-radius: 11px 11px 0 0;
+  box-shadow: 0 1px 4px rgba(44, 137, 230, 0.35);
+}
+
+.task-banner .task-header-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-banner .task-header-info div {
+  margin-bottom: 5px;
+  font-size: 17px;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.95);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-banner .task-header-info div:last-child {
+  margin-bottom: 0;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.task-banner .task-header-info strong {
+  color: #fff;
+}
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.enh-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: auto;
+  line-height: 1.4;
+  font-size: 15px;
+  padding: 9px 24px;
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  border-radius: 6px;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  transition: all 0.25s ease;
+  white-space: nowrap;
+}
+
+.enh-banner-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: #fff;
+}
+
+.migrate-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: auto;
+  line-height: 1.4;
+  font-size: 16px;
+  font-weight: bold;
+  padding: 10px 30px;
+  border: none;
+  border-radius: 6px;
+  background: #fff;
+  color: #2c89e6;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 21, 41, 0.25);
+  transition: all 0.25s ease;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.migrate-banner-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(0, 21, 41, 0.35);
+  background: #f0f9ff;
+}
+
+.migrate-banner-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* ═══ 重新扫描：模式 radio（对齐原最新版样式）═══ */
+.rescan-action {
+  display: block;
+}
+
+.rescan-action .rescan-mode-label {
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+  cursor: pointer;
+  margin-bottom: 0;
+  font-size: 16px;
+  line-height: 1;
+  margin-left: 14px;
+  vertical-align: middle;
+}
+
+.rescan-action .plx-radio {
+  position: absolute;
+  z-index: -1;
+  opacity: 0;
+}
+
+.rescan-action .radio-substitute {
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+  cursor: pointer;
+  height: 14px;
+  width: 14px;
+  margin-top: 0;
+  margin-right: 3px;
+  border: 1px solid #bfbfbf;
+  border-radius: 14px;
+  background-color: #fff;
+  vertical-align: middle;
+}
+
+.rescan-action .plx-radio:hover + .radio-substitute {
+  border-color: #1993ff;
+}
+
+.rescan-action .plx-radio:checked + .radio-substitute {
+  border-color: #1993ff;
+  background-color: #1993ff;
+  box-shadow: inset 0 0 0 2px #fff;
+}
+
+.rescan-action .rescan-model-select {
+  width: 200px;
+  margin-left: 14px;
+}
+
+/* ═══ AI 强化扫描：过程输出抽屉（对齐原最新版）═══ */
+.enh-drawer {
+  position: fixed;
+  top: 60px;
+  right: 0;
+  bottom: 0;
+  width: 480px;
+  max-width: 92vw;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border-left: 1px solid #e1e4e8;
+  box-shadow: -4px 0 12px rgba(0, 21, 41, 0.12);
+  transform: translate(100%);
+  transition: transform 0.25s ease;
+}
+
+.enh-drawer.open {
+  transform: translate(0);
+}
+
+.enh-drawer .panel-header {
+  height: 48px;
+  flex-shrink: 0;
+}
+
+.enh-drawer .panel-content {
+  max-height: none !important;
+  min-height: 0 !important;
+  flex: 1 1 0 !important;
+  overflow-y: auto !important;
+  margin: 8px;
+  padding: 10px;
+  background: #fff;
+  border-radius: 4px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+  color: #333;
+}
+
+.enh-drawer .panel-content p:last-child {
+  margin-bottom: 0;
+}
+
+.enh-drawer-status {
+  font-size: 12px;
+  font-weight: 400;
+  color: #8c8c8c;
+  margin-right: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.enh-drawer-status.err {
+  color: #f5222d;
+}
+
+.suggestion-expand-hint {
+  margin-top: 8px;
+  padding: 8px;
+  background: #fafafa;
+  border: 1px dashed #d9d9d9;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #666;
+  text-align: center;
+}
+
+.suggestion-expand-btn {
+  margin-left: 8px;
+  padding: 2px 10px;
+  border: 1px solid #1677ff;
+  color: #1677ff;
+  background: #fff;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.suggestion-expand-btn:hover {
+  background: #e6f4ff;
+}
+
+
+/* ─── 右侧「AI 建议」抽屉（面板主体样式复用迁移页 markdown.css 的
+   panel-header/panel-content/加载动画，这里只做抽屉定位与高度覆盖） ─── */
+.enh-drawer {
+  position: fixed;
+  top: 60px;
+  right: 0;
+  bottom: 0;
+  width: 480px;
+  max-width: 92vw;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border-left: 1px solid #e1e4e8;
+  box-shadow: -4px 0 12px rgba(0, 21, 41, 0.12);
+  transform: translateX(100%);
+  transition: transform 0.25s ease;
+}
+
+.enh-drawer.open {
+  transform: translateX(0);
+}
+
+.enh-drawer .panel-header {
+  height: 48px;
+  flex-shrink: 0;
+}
+
+/* 覆盖 markdown.css 的 max-height:78.7vh 硬编码：内容区填满抽屉剩余高度 */
+.enh-drawer .panel-content {
+  max-height: none !important;
+  min-height: 0 !important;
+  flex: 1 1 0 !important;
+  overflow-y: auto !important;
+  margin: 8px;
+}
+
+/* loading 动画：去掉 height:100% + 居中，避免长面板里上下大片空白
+   （与迁移页 .ai-suggestions-panel 同款覆盖） */
+.enh-drawer .ai-loading-container {
+  height: auto !important;
+  justify-content: flex-start !important;
+  padding-top: 8px !important;
+}
+
+.enh-drawer-status {
+  font-size: 12px;
+  font-weight: 400;
+  color: #8c8c8c;
+  margin-right: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.enh-drawer-status.err {
+  color: #f5222d;
 }

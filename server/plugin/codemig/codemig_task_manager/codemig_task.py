@@ -583,7 +583,11 @@ def create_and_process_task(user_name, user_id, task_name, dir_id, zip_name,
     if not status:
         LOGGER.error(f"Error: Has processing task error: {message}.")
         return {"code": -1, "msg": f"Backend Error! {message}"}
-    return {"code": 0, "msg": ResponseCode.OK, "task_id": task_id}
+    # dir_id 随响应返回：前端建任务页跟踪 AI 强化扫描时需要它查
+    # /task/enhanced_rescan_status（task_id 不够——静态扫描 0 问题的新任务
+    # files 为空，前端无法反查 dir_id，导致扫描中抽屉无输出）
+    return {"code": 0, "msg": ResponseCode.OK, "task_id": task_id,
+            "dir_id": dir_id}
 
 
 def check_taskname(task_name):

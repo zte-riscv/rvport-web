@@ -220,7 +220,11 @@ def query_user_task_files(user_name, task_id, user_id):
         user_name, task_id, user_id)
     if not status:
         return {"code": -1, "msg": data}
-    return {"code": 0, "msg": ResponseCode.OK, "data": create_data(user_name, data)}
+    payload = create_data(user_name, data)
+    # dir_id 随响应返回：目录级缺失（如 avx/ 目录名触发架构检测）时 files
+    # 可能为空，前端任务页进入一键迁移视图需要 dir_id 而无法从 files 反查。
+    payload["dir_id"] = data[6]
+    return {"code": 0, "msg": ResponseCode.OK, "data": payload}
 
 
 def query_dir_id_by_task_id(task_id):
@@ -345,7 +349,7 @@ def query_user_task_files_from_database(user_name, task_id, user_id):
             file_id, file_path, num_changed_lines = row
             select_file_info.append((task_id, dir_id, file_id, file_path, num_changed_lines or 0))
         return True, (task_name, created_time, summary, task_file_summary, select_file_info,
-                      is_scan_dependence)
+                      is_scan_dependence, dir_id)
     except (sqlite3.Error, sqlcipher3.dbapi2.DatabaseError) as err:
         LOGGER.error("Database operation failed: %s", err)
         return False, "Database Error!"
@@ -375,7 +379,7 @@ def convert_summary(summary, task_file_summary):
 
 def create_data(user_name, data):
     (task_name, created_time, summary, task_file_summary, select_file_info,
-     is_scan_dependence) = data
+     is_scan_dependence, _dir_id) = data
     dir_id_set = set()
     files = []
     for i, row in enumerate(select_file_info):

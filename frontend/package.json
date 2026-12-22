@@ -27,7 +27,7 @@
     "ngx-echarts": "^19.0.0",
     "ngx-markdown": "^19.0.0",
     "ngx-monaco-editor-v2": "^19.0.2",
-    "paletx": "^25.100100.20534523",
+    "paletx": "file:../../../../../../../../tmp/paletx-pack/paletx-25.30060000.23644749.tgz",
     "rxjs": "~7.8.0",
     "tslib": "^2.3.0",
     "zone.js": "~0.15.0"

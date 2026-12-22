@@ -344,7 +344,7 @@ def update_file_suggestion_to_database(user_name, dir_id, file_id, my_changes):
         if conn:
             conn.close()
 
-def mark_as_deleted(task_id, request):
+def mark_as_deleted(task_id, request, user_name=None):
     LOGGER.info("Delete the task related information.")
     # 删除数据库中数据
     result = OpLogResult.SUCCESS
@@ -379,6 +379,19 @@ def mark_as_deleted(task_id, request):
                 ).update({
                     CodemigDirectoryStorage.has_removed: 1
                 }, synchronize_session=False)
+
+            # 3.5 清理各 dir 的 AI 强化扫描过程日志（enhscan_last.log）。
+            #     软删除保留目录文件到 permanent_delete，但日志若不删，
+            #     重建相同项目后前端回看抽屉会拉到已删除任务的旧输出。
+            if user_name:
+                for _dir_id in dir_ids:
+                    try:
+                        log_path = os.path.join(get_codemig_data_path(), str(user_name),
+                                                str(_dir_id), 'enhscan_last.log')
+                        if os.path.exists(log_path):
+                            os.remove(log_path)
+                    except OSError:
+                        pass  # 日志清理失败不阻塞删除
             
             # 4. 查询任务信息获取 task_name
             task = session.query(CodemigTasks).filter(

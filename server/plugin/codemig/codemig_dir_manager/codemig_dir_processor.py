@@ -159,10 +159,10 @@ def _remove_migrate_volumes(user_name, dir_id):
     """删除工程时清理一键迁移的 docker 命名卷（best-effort，失败不阻塞删工程）。
 
     卷名规则与 query_ai_handler._migrate_named_volume_name 保持一致：
-    codemig_migrate_{pm|ut|mca}_{safe_user}_{dir_id}，改名需同步两处。
+    codemig_migrate_{pm|ut|es}_{safe_user}_{dir_id}，改名需同步两处。
     """
     safe_user = re.sub(r'[^a-zA-Z0-9_.-]', '_', str(user_name))[:32] or 'u'
-    for prefix in ('codemig_migrate_pm', 'codemig_migrate_ut', 'codemig_migrate_mca'):
+    for prefix in ('codemig_migrate_pm', 'codemig_migrate_ut', 'codemig_migrate_es'):
         volume_name = f"{prefix}_{safe_user}_{dir_id}"
         try:
             subprocess.run(

@@ -7,7 +7,9 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
@@ -63,6 +65,8 @@ from plugin.codemig.codemig_common.common_git import (
 )
 from plugin.codemig.codemig_common.codemig_common_utils import (
     FileSource,
+    ChangeType,
+    BEGIN_TRANSACTION,
     get_database_path,
     query_file_by_path_from_database,
     query_file_info_from_database,
@@ -88,6 +92,7 @@ from plugin.codemig.dependence_process.models import (
     FileDependenceSuggestion,
 )
 from plugin.codemig.solver.solvers_mapping import SolverType
+from plugin.codemig.codemig_common.migration_class import MigrationClass
 from framework.config_manager.config import ConfigKeys,SysConfig
 
 LOGGER = logger.init_log('codemig')
@@ -376,6 +381,91 @@ def _chown_app_before_kill(container_name: Optional[str]) -> None:
         # 容器已退出 / 不存在 / docker daemon 不可用 / chown 超时 —— 吞掉，
         # 由随后的 docker rm -f -v 收尾，残留留给运维救援命令处理。
         pass
+
+
+def _spawn_agent_watchdog(process: subprocess.Popen, container_name: Optional[str],
+                          idle_timeout_sec: int = 1800,
+                          poll_interval_sec: int = 60):
+    """启动 pi agent 看门狗线程：监测容器内 pi 进程 CPU 是否长时间停滞。
+
+    背景（线上实锤）：LLM 流式响应中断后 pi 无超时/重试机制，永久 sleep
+    等待 EOF——表现为容器存活但扫描永不结束（卡过 70 分钟）。pi 卡死时
+    进程 CPU 时间完全不变，本看门狗据此判定：CPU 停滞超过 idle_timeout_sec
+    即 docker kill 容器，readline 收到 EOF，主流程按 agent 异常收尾。
+
+    设计约束：
+      - 只监测、不阻塞：daemon 线程，主流程结束（finally cleanup）后
+        容器已不存在，watchdog 下一轮探测不到 pi 进程即自行退出。
+      - CPU 采样用容器内 1 号/主进程的 /proc/<pid>/stat（utime+stime）；
+        读不到（容器已退出）直接结束。
+      - LLM 正常流式期间 pi 有网络解析等 CPU 活动，且工具执行（grep 等）
+        CPU 活跃——停滞阈值 30 分钟远大于正常间隔，不会误杀。
+      - 若 process 已退出（正常结束）看门狗自动停止。
+
+    Args:
+        process: docker run 的 Popen（docker CLI 宿主进程）
+        container_name: docker_<uuid>（None 则不启动看门狗）
+        idle_timeout_sec: CPU 无增长的判定阈值（默认 30 分钟）
+        poll_interval_sec: 采样间隔（默认 60s）
+    """
+    if not container_name:
+        return
+
+    def _watch():
+        # 容器内 pi 主进程 PID：docker run 的入口是 sh -c '...; pi ...'，
+        # pi 一般是容器内 PID 1 的子进程；直接扫容器内占用内存最大的
+        # 非 sh 进程不精确，改用 docker top 找 pi。
+        last_cpu = None
+        idle_since = None
+        LOGGER.info(f"[watchdog] 启动: container={container_name}, "
+                    f"idle_timeout={idle_timeout_sec}s")
+        while True:
+            time.sleep(poll_interval_sec)
+            try:
+                if process.poll() is not None:
+                    LOGGER.info("[watchdog] docker CLI 进程已退出，看门狗停止")
+                    return
+                # 容器还在吗
+                inspect = subprocess.run(
+                    ["docker", "inspect", "--format",
+                     "{{.State.Running}} {{.State.Pid}}", container_name],
+                    capture_output=True, text=True, timeout=10)
+                if inspect.returncode != 0 or not inspect.stdout.strip().startswith("true"):
+                    LOGGER.info(f"[watchdog] 容器已退出，看门狗停止: {container_name}")
+                    return
+                host_pid = inspect.stdout.split()[1].strip()
+                # 容器内所有进程的 CPU ticks 求和（/proc 是宿主机命名空间视图，
+                # 容器进程在宿主机 /proc/<host_pid>/… 不可见，改用 docker exec）
+                stat = subprocess.run(
+                    ["docker", "exec", container_name, "sh", "-c",
+                     "cat /proc/[0-9]*/stat 2>/dev/null | awk '{s+=($14+$15)} END {print s}'"],
+                    capture_output=True, text=True, timeout=15)
+                if stat.returncode != 0 or not stat.stdout.strip():
+                    LOGGER.info("[watchdog] 无法读取容器 CPU（容器可能已退出），停止")
+                    return
+                cpu_ticks = int(stat.stdout.strip())
+                now = time.time()
+                if last_cpu is not None and cpu_ticks == last_cpu[0]:
+                    if idle_since is None:
+                        idle_since = last_cpu[1]
+                    if now - idle_since >= idle_timeout_sec:
+                        LOGGER.warning(
+                            f"[watchdog] 容器 {container_name} CPU 已停滞 "
+                            f"{int(now - idle_since)}s，判定 agent 卡死，强制终止")
+                        _chown_app_before_kill(container_name)
+                        subprocess.run(["docker", "kill", container_name],
+                                       capture_output=True, timeout=30)
+                        return
+                else:
+                    idle_since = None
+                last_cpu = (cpu_ticks, now)
+            except (subprocess.SubprocessError, ValueError, OSError,
+                    IndexError) as e:
+                LOGGER.warning(f"[watchdog] 采样异常（继续）: {e}")
+
+    t = threading.Thread(target=_watch, daemon=True,
+                         name=f"agent-watchdog-{container_name}")
+    t.start()
 
 
 def cleanup_process(process: subprocess.Popen, container_name: Optional[str] = None) -> None:
@@ -4186,7 +4276,8 @@ def _create_project_agent_process(content: str, file_path: str, agent_config,
                                   skill_name: str = 'projectmigrate',
                                   inject_skill: bool = True,
                                   resume: bool = False,
-                                  named_volume: Optional[str] = None) -> subprocess.Popen:
+                                  named_volume: Optional[str] = None,
+                                  force_write_prompt: bool = False) -> subprocess.Popen:
     """
     创建项目级迁移 / 阶段技能的 Agent 进程。
 
@@ -4194,12 +4285,13 @@ def _create_project_agent_process(content: str, file_path: str, agent_config,
     若 inject_skill=True，先将 /app/.skills/{skill_name} 复制到 pi 和 cursor
     的 skills 目录，使对应 skill 对 Agent 可见。
 
-    inject_skill=False 时（v4.x 推荐用于 uttest）：
+    inject_skill=False 时（v4.x 推荐用于 uttest / enhancedscan）：
       不做 cp，不依赖容器内是否有烘焙 skill，agent 完全靠 prompt 内容工作。
 
     skill_name 可选值：
       - 'projectmigrate'（默认，向后兼容一键迁移）
       - 'uttest'（② 功能验证）
+      - 'enhancedscan'（强化扫描）
 
     resume 与 named_volume（v4.x.0-RESUME，一键迁移中断恢复）：
       - 默认 resume=False / named_volume=None 时函数行为与改前完全一致
@@ -4208,6 +4300,13 @@ def _create_project_agent_process(content: str, file_path: str, agent_config,
         用于容器异常中断后从 pi 会话存档继续推进。
       - named_volume：非 None 时将 docker 命名卷额外挂到容器内的 /root/.pi，
         以持久化 pi 会话存档。默认 None 表示不挂载，对旧路径零影响。
+
+    force_write_prompt（强化扫描用）：
+      - 默认 False：.prompt.txt 已存在时跳过（三阶段语义——
+        _build_projectmigrate_prompt 恰在 stage:before commit 前写入了它）。
+      - True：无视已存在文件强制覆盖。强化扫描不走 stage:before commit，
+        repo 里可能残留上一次一键迁移/验证的 .prompt.txt，
+        不覆盖的话 agent 会读到旧迁移提示词、执行错误任务。
     """
     creds, err = _resolve_agent_credentials(agent_config)
     if err:
@@ -4230,7 +4329,7 @@ def _create_project_agent_process(content: str, file_path: str, agent_config,
     if resume:
         # v4.x.0-RESUME：恢复路径不再写 .prompt.txt，让 pi 从 /root/.pi/sessions/ 恢复上下文。
         LOGGER.info(f"[resume] 跳过 .prompt.txt 写入，使用命名卷里的 pi 会话存档")
-    elif not os.path.exists(prompt_file):
+    elif force_write_prompt or not os.path.exists(prompt_file):
         try:
             with open(prompt_file, 'w', encoding='utf-8') as f:
                 f.write(content)
@@ -4289,7 +4388,11 @@ def _create_project_agent_process(content: str, file_path: str, agent_config,
         extra_mounts=extra_mounts,
     )
 
-    return _spawn_docker_agent(command, env, cmd_list)
+    proc = _spawn_docker_agent(command, env, cmd_list)
+    # 项目级 Agent 容器：启动 CPU 停滞看门狗（pi 对 LLM 流中断无超时，
+    # 卡死实锤 70 分钟——超阈值由看门狗强制终止容器收尾）
+    _spawn_agent_watchdog(proc, f"docker_{request_uuid}")
+    return proc
 
 
 # =============================================================================
@@ -4306,6 +4409,7 @@ def _create_project_agent_process(content: str, file_path: str, agent_config,
 _VOLUME_STAGE_PREFIX = {
     'projectmigrate': 'codemig_migrate_pm',
     'uttest': 'codemig_migrate_ut',
+    'enhancedscan': 'codemig_migrate_es',
 }
 
 
@@ -4866,19 +4970,43 @@ def _build_skill_runner(skill_name: str, prompt_template: str, stage_label_cn: s
             # skill_name → 规范阶段 id（与前端 flowNodes id 一致）：
             #   uttest → ut_test
             stage_id = {'uttest': 'ut_test'}.get(skill_name, skill_name)
-            create_ai_info_to_database(
-                user.user_name, dir_id, 0, request_uuid, str(repo_path), model, cmd,
-                stage=stage_id)
+            # 强化扫描互斥（反向守卫另一半在 views.py）：
+            # 锁必须在「返回流式 Response」之前获取，但其释放要绑定到流的
+            # 生命周期——with + return 会让锁随 handler 返回提前释放
+            # （流还没被消费锁就没了）。因此这里用
+            # _try_acquire_migrate_lock + _lock_guarded_project_stream：
+            # acquire 同步完成（失败立即回错），release 在流耗尽/中断时执行。
+            if not _try_acquire_migrate_lock(user.user_name, dir_id,
+                                             stage_id, request_uuid):
+                held = _is_migrate_stage_running(user.user_name, dir_id)
+                held_label = _MIGRATE_STAGE_LABELS.get(held[0], held[0]) if held else '其他迁移阶段'
+                suggestion = f"「{held_label}」阶段进行中，请等待完成后再启动当前阶段"
+                LOGGER.warning(f"[{stage_label_cn}] 迁移锁被占用: user={user.user_name}, "
+                               f"dir_id={dir_id}, held={held}")
+                return Response(
+                    to_line(AiDataStatus.BACKEND_ERROR, suggestion),
+                    mimetype='application/json')
+            try:
+                create_ai_info_to_database(
+                    user.user_name, dir_id, 0, request_uuid, str(repo_path), model, cmd,
+                    stage=stage_id)
 
-            _key_prefix = (agent_config.get("api_key") or "")[:3] if agent_config else ""
+                _key_prefix = (agent_config.get("api_key") or "")[:3] if agent_config else ""
 
-            # 6. 流式返回（完成后对全部迁移文件 rescan + commit）
-            return Response(
-                generate_project_agent_response(
-                    process, user.user_name, dir_id, file_list, request_uuid, start_time,
-                    agent_model=model, key_prefix=_key_prefix, before_hash=before_hash,
-                ),
-                mimetype='application/json')
+                # 6. 流式返回（完成后对全部迁移文件 rescan + commit；锁随流生命周期释放）
+                return Response(
+                    _lock_guarded_project_stream(
+                        generate_project_agent_response(
+                            process, user.user_name, dir_id, file_list, request_uuid, start_time,
+                            agent_model=model, key_prefix=_key_prefix, before_hash=before_hash,
+                        ),
+                        user.user_name, dir_id, request_uuid,
+                    ),
+                    mimetype='application/json')
+            except Exception:
+                # acquire 之后、返回流之前出错：立即释放锁，避免残留
+                _release_migrate_lock(user.user_name, dir_id, request_uuid)
+                raise
 
         except FileNotFoundError as e:
             save_intermediate_state_on_failure(user.user_name, dir_id, reason='intermediate-error')
@@ -4913,6 +5041,548 @@ run_ut_test = _build_skill_runner(
     # 消除「写盘失败」「目录权限」「assets 找不到」等失败点。
     inject_skill_via_repo=False,
 )
+
+
+# =============================================================================
+# AI 强化扫描（enhanced scan）：对齐原项目 tool_clean 版本
+# -----------------------------------------------------------------------------
+# 定位：静态扫描器（18 种识别器 + AC 自动机）只能覆盖规则内的问题；本功能在
+# Docker 容器内拉起一个只读扫描 Agent，重点找静态规则覆盖不到的架构迁移点
+# （x86/ARM intrinsics、内联汇编寄存器约束、架构条件分支缺 __riscv 兜底、
+# 构建脚本专用 flag、缺失架构变体文件等），把新发现 APPEND 到 scan_result.json，
+# 再由 _apply_enhanced_scan_results 回写任务数据库（只增不改不删）。
+#
+# 与一键迁移（query_project_migrate）的差异：
+#   - 无流式 Response / 无 manual_items / 无 resume；后台线程跑，前端轮询状态
+#   - stage='enhanced_scan' 落 codemig_task_ai（file_id=0 项目级标记）
+#   - 工作流全在 enhancedscan_prompt_template 内（inject_skill=False），
+#     与 uttest 同模式，不依赖容器内烘焙 skill
+#   - 只读：除 scan_result.json 外禁止创建/修改/删除任何文件
+# =============================================================================
+
+# 触发 prompt：让 agent 自主 read_file 读取 scan_result.json（与 projectmigrate 同思路）
+enhancedscan_prompt_template = (
+    "【语言要求（最高优先级，先于一切任务指令）】\n"
+    "你的所有输出必须全程使用简体中文，包括思考过程（thinking）、扫描发现、"
+    "去重说明与最终总结。禁止输出英文句子或英文段落，"
+    "禁止 Let me... / I need to... 式英文思考；"
+    "代码 / 命令 / 文件路径 / 函数名 / 宏名保持英文原样；中文标点用全角（，。、；？！）。\n"
+    "派发给 subagent/fork 的每条指令都必须写明「用简体中文汇报」，"
+    "子任务不继承本对话的语言约定，漏写则子代理会用英文回复。\n"
+    "以下任务指令均以此语言要求为前提：\n\n"
+    "你是 RISC-V 架构迁移扫描专家。请对 /app 目录下的整个项目执行强化扫描，"
+    "找出静态扫描器遗漏的架构迁移问题，并补充进迁移清单。"
+    "本次任务是**只读扫描**：除了 /app/scan_result.json 之外，"
+    "禁止创建、修改、删除任何文件。\n\n"
+    "【工作流步骤】\n"
+    "1. **读取现有清单**：用 read_file 工具读取 /app/scan_result.json。"
+    "其中 suggestion_class[] 是已有迁移建议清单，missing_class[] 是已有缺失文件清单。"
+    "记住它们的 (file_path, start_line, solver_type) 组合，后续去重用。\n"
+    "2. **重新扫描 /app**（只读，用 read_file / run_shell_command(grep/rg 等)）："
+    "重点找静态扫描器覆盖不到的问题类型：\n"
+    "   a. x86 intrinsics：_mm256_ / _mm512_ / _mm_ 前缀函数、"
+    "immintrin.h / emmintrin.h / xmmintrin.h 头、AVX/SSE/AVX512 宏标记；\n"
+    "   b. ARM intrinsics：arm_neon.h、vld1q_ / vaddq_ / vdupq_n_ 等 NEON 函数；\n"
+    "   c. 内联汇编：__asm__ __volatile__ / asm(...) 含 x86 寄存器约束"
+    "(\"=a\"/\"b\"/\"c\"/\"D\"/\"S\"、cpuid、rdtsc、bswap）；\n"
+    "   d. 架构条件分支：#if defined(__x86_64__) / __i386__ / __arm__ / __aarch64__ "
+    "的分支缺 __riscv 兜底；\n"
+    "   e. 构建脚本：Makefile/CMakeLists/meson.build 里的 -mavx / -msse / -march=x86-64 / "
+    "-mcpu=cortex-* / -mfpu= 等 x86/ARM 专用编译 flag；\n"
+    "   f. 缺失架构变体：存在 *_x86_64 / *_amd64 / *_arm64 / *_aarch64 文件"
+    "而同目录无 *_riscv64 / *_rv64 兄弟文件。\n"
+    "3. **去重与核实**：对照第 1 步的既有条目，按 (file_path, start_line, solver_type) 去重；"
+    "对每个候选发现读上下文确认是真实迁移问题（不是注释、不是已适配代码、"
+    "不是 #if __riscv 分支内的代码），避免误报。\n"
+    "4. **追加写回 /app/scan_result.json（APPEND ONLY）**：把确认的新发现追加进对应数组，"
+    "严格遵循既有条目的字段格式：\n"
+    "   - suggestion_class[] 新条目（9 字段）：class_type=\"suggestion_class\"、"
+    "file_name=basename、file_path=容器路径 /app/...、solver_type=下表整数、"
+    "solver_description=对应描述、start_line/end_line=1 起始的闭区间行号、"
+    "migration_suggestion=具体可执行的迁移建议（写清楚换成什么 RVV intrinsic / "
+    "如何改写汇编 / 需要补什么文件）、status=\"TODO\"、marking=\"\"；\n"
+    "   - solver_type 对照表（必须用整数，禁止自造）："
+    "0=Makefile、1=内联函数(intrinsics)、2=内置函数(builtin)、3=宏定义、"
+    "4=内联汇编、5=汇编文件、6=Java源代码、7=Python源代码、8=Go源代码、"
+    "9=Shell源代码、10=构建脚本、11=GO配置文件、12=Rust源代码、13=Rust配置文件；\n"
+    "   - missing_class[] 新条目（7 字段）：class_type=\"missing_class\"、"
+    "missing_path=容器路径 /app/...、is_file=bool、"
+    "existing_arch_paths=[同架构兄弟的 /app/... 路径]、"
+    "migration_suggestion、status=\"TODO\"、marking=\"\"；\n"
+    "   - 同步修正顶层 suggestion_class_count / missing_class_count 为数组实际长度。\n"
+    "   【禁止】修改既有条目（含其 status/marking）、删除条目、改动 target 字段、"
+    "新建任何其他文件、修改任何源码 / 构建文件。发现已有条目行号漂移也不要动它。\n"
+    "5. **中文总结**：报告新增了多少条建议（按 solver_type 分组计数）与多少条缺失文件，"
+    "每类举 1-2 个代表性例子（文件+行号+一句话问题说明）。\n\n"
+    "【输出纪律】\n"
+    "整份 scan_result.json 保持合法 JSON（写回前自检括号闭合）。"
+    "没有新发现时明确说明「未发现静态扫描遗漏项」，不要为了凑数硬造条目。"
+)
+
+# 强化扫描容器路径前缀（agent 输出的是容器内 /app/... 路径，落库前转 repo 相对路径）
+_ENHSCAN_CONTAINER_PREFIX = '/app/'
+
+# 强化扫描建议的 append_or_replace 语义映射：
+#   - 常规 solver_type（0/4/5/6..13）→ OTHER（按建议原文展示，不参与替换语义）
+#   - INTRINSICS(1) → REPLACE（整段替换）
+#   - BUILTIN(2) / MACROS(3) → APPEND（追加建议行）
+_ENHSCAN_APPEND_OR_REPLACE = {
+    t: ChangeType.OTHER.value for t in range(14)
+}
+_ENHSCAN_APPEND_OR_REPLACE.update({
+    SolverType.INTRINSICS.value: ChangeType.REPLACE.value,
+    SolverType.BUILTIN.value: ChangeType.APPEND.value,
+    SolverType.MACROS.value: ChangeType.APPEND.value,
+})
+
+# 迁移三阶段（①②）运行锁标签：强化扫描与静态重扫的启动守卫反向互斥用
+_MIGRATE_STAGE_LABELS = {
+    'project_migrate': '一键迁移（代码生成）',
+    'ut_test': '功能验证',
+}
+
+# 强化扫描 / 三阶段的内存运行锁：{ (user_name, dir_id): (stage, request_uuid) }
+_migrate_running_locks = {}
+_migrate_running_lock_guard = threading.Lock()
+
+
+def _try_acquire_migrate_lock(user_name: str, dir_id, stage: str,
+                              request_uuid: str) -> bool:
+    """原子获取迁移阶段运行锁；已被占用返回 False。
+
+    锁的持有期必须覆盖整个流式响应生命周期（生成器被消费完毕/中断为止），
+    因此acquire 在返回 Response 之前调用，release 绑定在
+    _lock_guarded_project_stream 的 finally 里——不能放在请求 handler 的
+    with 块里（with 会随 return 提前退出、锁提前释放）。
+    """
+    key = (user_name, dir_id)
+    with _migrate_running_lock_guard:
+        held = _migrate_running_locks.get(key)
+        if held:
+            return False
+        _migrate_running_locks[key] = (stage, request_uuid)
+        return True
+
+
+def _release_migrate_lock(user_name: str, dir_id, request_uuid: str) -> None:
+    """释放迁移阶段运行锁（仅当锁仍由本次 request_uuid 持有时）。
+
+    幂等：锁已不存在 / 已被后续同名 request 持有时均为 no-op。
+    """
+    key = (user_name, dir_id)
+    with _migrate_running_lock_guard:
+        if _migrate_running_locks.get(key, (None, None))[1] == request_uuid:
+            _migrate_running_locks.pop(key, None)
+
+
+def _lock_guarded_project_stream(gen, user_name: str, dir_id, request_uuid: str):
+    """包装项目级流式生成器：在第一个 chunk 被消费前持锁，生成器
+    耗尽 / GeneratorExit / 任何异常时在 finally 释放。
+
+    解决「with + return Response(gen)」导致锁随 handler 返回提前释放的问题：
+    锁的释放绑定到流的实际生命周期，而不是请求函数的栈帧。
+    """
+    try:
+        for chunk in gen:
+            yield chunk
+    finally:
+        _release_migrate_lock(user_name, dir_id, request_uuid)
+
+
+def _migrate_running_lock_guard_ctx(user_name: str, dir_id, stage: str, request_uuid: str):
+    """[兼容保留] 同步持锁上下文。
+
+    注意：不要用于「with 内 return Response(生成器)」的流式场景——
+    with 会随 return 提前退出、锁提前释放。流式路径请使用
+    _try_acquire_migrate_lock + _lock_guarded_project_stream 组合。
+    """
+    key = (user_name, dir_id)
+    with _migrate_running_lock_guard:
+        if key in _migrate_running_locks:
+            raise RuntimeError(
+                f"migrate stage '{_migrate_running_locks[key][0]}' already running")
+        _migrate_running_locks[key] = (stage, request_uuid)
+    try:
+        yield
+    finally:
+        _release_migrate_lock(user_name, dir_id, request_uuid)
+
+
+def _is_migrate_stage_running(user_name: str, dir_id):
+    """只读探测：该工程当前是否有迁移三阶段（①②）之一在跑。
+
+    供强化扫描 / 静态重扫的启动守卫反向互斥用（一键迁移侧已有
+    对强化扫描的正向检查，这里是补齐另一半）。返回 None 或
+    (stage, request_uuid)。
+    """
+    key = (user_name, dir_id)
+    with _migrate_running_lock_guard:
+        held = _migrate_running_locks.get(key)
+        return (held[0], held[1]) if held else None
+
+
+def _is_admin_user(user_id) -> bool:
+    """判断 user_id 是否管理员（强化扫描模型选择按角色过滤 Key 列表用）"""
+    if not user_id:
+        return False
+    try:
+        user = UserManager.query_by_id(user_id)
+        return bool(user and getattr(user, 'role', '') == 'admin')
+    except Exception as e:  # noqa
+        LOGGER.warning(f"[强化扫描] 查询用户角色失败（按非管理员处理）: {e}")
+        return False
+
+
+def _enhscan_rel_from_container(file_path: str):
+    """容器路径 /app/x/y.c → repo 相对路径 x/y.c（非法路径返回 None）。"""
+    p = str(file_path or '').strip()
+    if not p.startswith(_ENHSCAN_CONTAINER_PREFIX):
+        return None
+    rel = p[len(_ENHSCAN_CONTAINER_PREFIX):].strip()
+    if not rel or rel.startswith('/') or '..' in rel.split('/'):
+        return None
+    return rel
+
+
+def _write_scan_result_for_enhanced_scan(user_name, dir_id):
+    """
+    强化扫描前置：确保 <repo>/scan_result.json 存在且反映当前 DB 状态。
+
+    复用 _build_projectmigrate_prompt（prompt_to_write=None：不写 .prompt.txt，
+    由 _create_project_agent_process 自己写强化扫描的 prompt），它会把 DB 中的
+    suggestion_class / missing_class 全量重生成到 scan_result.json。
+
+    兜底：零建议工程（_build_projectmigrate_prompt 在无建议时早退不写文件——
+    恰恰是强化扫描最有价值的场景）时自行写骨架 JSON，让 agent 拿到
+    空清单起点而不是读一个不存在的文件。
+
+    Returns:
+        tuple: (ok, file_list)
+    """
+    try:
+        repo_path = get_repo_path(user_name, dir_id)
+        content, file_list = _build_projectmigrate_prompt(
+            user_name, dir_id, manual_items=None, task_id=None,
+            prompt_to_write=None)
+        if content and file_list:
+            return True, file_list
+        # 零建议工程：写骨架 scan_result.json
+        skeleton = {
+            "target": "/app",
+            "suggestion_class_count": 0,
+            "missing_class_count": 0,
+            "suggestion_class": [],
+            "missing_class": [],
+        }
+        scan_result_path = os.path.join(str(repo_path), 'scan_result.json')
+        try:
+            with open(scan_result_path, 'w', encoding='utf-8') as f:
+                json.dump(skeleton, f, ensure_ascii=False, indent=2)
+            LOGGER.info("[强化扫描] 工程无既有建议，已写入骨架 scan_result.json")
+        except OSError as e:
+            LOGGER.error(f"[强化扫描] 写入骨架 scan_result.json 失败: {e}")
+            return False, []
+        return True, []
+    except Exception as e:  # noqa
+        LOGGER.error(f"[强化扫描] 生成 scan_result.json 失败: {e}", exc_info=True)
+        return False, []
+
+
+def start_enhanced_scan_agent(user_name, user_id, dir_id, model, api_format,
+                              request_uuid):
+    """
+    启动强化扫描 Agent 容器（不返回 Flask Response，供后台线程调用）。
+
+    与 query_project_migrate 的差异：
+    - 无流式 Response / 无 manual_items / 无 resume；
+    - stage='enhanced_scan' 落 codemig_task_ai（file_id=0 项目级标记）；
+    - 工作流全在 enhancedscan_prompt_template 内（inject_skill=False，
+      与 uttest 同模式，不依赖容器内 SKILL.md）。
+
+    Returns:
+        tuple: (error, process, file_list, cmd)
+            error: None 表示成功；否则为 {"code": -1, "msg": str}
+            process: subprocess.Popen；失败时为 None
+            file_list: _build_projectmigrate_prompt 返回的文件清单
+            cmd: 实际启动命令（已入库）
+    """
+    ok, file_list = _write_scan_result_for_enhanced_scan(user_name, dir_id)
+    if not ok:
+        return {"code": -1, "msg": "无法生成 scan_result.json"}, None, [], ''
+
+    if not model:
+        return {"code": -1, "msg": "未选择模型，无法启动强化扫描"}, None, [], ''
+
+    is_admin = _is_admin_user(user_id)
+    agent_config = get_agent_config_from_db(model, user_id=user_id,
+                                            is_admin=is_admin)
+    if not agent_config or not isinstance(agent_config, dict) or \
+            not agent_config.get('api_key'):
+        msg = (agent_config.get('msg') if isinstance(agent_config, dict)
+               else None) or '未找到可用的 API Key 配置'
+        return {"code": -1, "msg": msg}, None, [], ''
+
+    repo_path = get_repo_path(user_name, dir_id)
+    named_volume = _migrate_named_volume_name(user_name, dir_id, 'enhancedscan')
+    try:
+        _ensure_named_volume(named_volume)
+    except Exception as e:  # noqa
+        LOGGER.error(f"[强化扫描] 命名卷 {named_volume} 创建失败（继续）: {e}")
+
+    cmd_list = []
+    try:
+        process = _create_project_agent_process(
+            enhancedscan_prompt_template, str(repo_path), agent_config,
+            request_uuid, cmd_list, api_format,
+            skill_name='enhancedscan', inject_skill=False,
+            resume=False, named_volume=named_volume,
+            force_write_prompt=True)
+    except Exception as e:  # noqa
+        LOGGER.error(f"[强化扫描] 创建 Agent 进程失败: {e}", exc_info=True)
+        return {"code": -1, "msg": f"创建 Agent 进程失败: {e}"}, None, [], ''
+
+    if not isinstance(process, subprocess.Popen):
+        err = (process if isinstance(process, dict)
+               else {"code": -1, "msg": "创建 Agent 进程失败"})
+        return err, None, [], ''
+
+    cmd = ' '.join(cmd_list) if cmd_list else ''
+    create_ai_info_to_database(user_name, dir_id, 0, request_uuid,
+                               str(repo_path), model, cmd,
+                               stage='enhanced_scan')
+    return None, process, file_list, cmd
+
+
+def _apply_enhanced_scan_results(user_name, dir_id):
+    """
+    把 agent 补充进 scan_result.json 的新条目回写数据库（只增不改不删）。
+
+    为什么必须回写：scan_result.json 在每次 ①② 阶段运行时都会由
+    _build_projectmigrate_prompt 从 DB 全量重生成——AI 只改 json 不落库的话，
+    增强结果下次运行即被冲掉，前端清单也看不到。
+
+    Rules:
+        - suggestion_class：跳过 class_type=='manual_selection'（伪类型，
+          solver_type=6 与 Java 歧义；这些条目本来就有 is_manual=1 的 DB 行）；
+          按 (file_id, type, start_line) 去重；文件无 DB 行时新建（路径必须
+          真实存在于仓库，幻觉路径跳过）。
+        - missing_class：按既有 type=2 路径去重；新行必须至少带一条
+          existing_architecture 子行（query_missing_files_sql INNER JOIN 该表，
+          无子行则 UI 与后续 scan_result 重生成均不可见），agent 未提供时用
+          自身路径占位。
+
+    Returns:
+        dict: {"ok": bool, "added_suggestions": int, "added_missing": int,
+               "fail_reason": str|None}
+    """
+    from plugin.codemig.codemig_task_manager.query_processor import (
+        query_missing_files_sql, _repo_rel_segments)
+    from plugin.codemig.codemig_common.common_sql import (
+        SELECT_ALL_FILE_SQL, INSERT_FILE_SQL, INSERT_CHANGED_FILE_SQL,
+        INSERT_EXISTING_ARCHITECTURE_SQL, INSERT_EXISTING_ARCHITECTURE_DIR_SQL,
+        INSERT_SUGGESTION_WITH_IGNORE_SQL)
+
+    result = {"ok": False, "added_suggestions": 0, "added_missing": 0,
+              "fail_reason": None}
+
+    try:
+        repo_path = get_repo_path(user_name, dir_id)
+        scan_result_path = os.path.join(str(repo_path), 'scan_result.json')
+        if not os.path.exists(scan_result_path):
+            result["fail_reason"] = "scan_result.json 不存在"
+            return result
+        try:
+            with open(scan_result_path, 'r', encoding='utf-8') as f:
+                scan_data = json.load(f)
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+            result["fail_reason"] = f"scan_result.json 解析失败: {e}"
+            return result
+
+        db_path = get_database_path(user_name, dir_id)
+        if not db_path.exists():
+            result["fail_reason"] = f"任务数据库不存在: {db_path}"
+            return result
+        status, user_id = query_user_id_from_database(user_name, dir_id)
+        if not status or not user_id:
+            result["fail_reason"] = "无法确定任务 user_id"
+            return result
+
+        conn = get_conn(db_path)
+        try:
+            cursor = conn.cursor()
+            cursor.execute(BEGIN_TRANSACTION)
+            cursor.execute(SELECT_ALL_FILE_SQL)
+            all_rows = cursor.fetchall()
+            # repo 相对路径 → file_id 映射（SELECT_ALL_FILE_SQL: file_path,
+            # file_source, is_file, file_id）
+            path_to_file = {}
+            for fpath, _fsrc, _fisfile, fid in all_rows:
+                segs = _repo_rel_segments(fpath)
+                if segs:
+                    path_to_file['/'.join(segs)] = fid
+
+            # 既有建议三元组去重集合
+            existing_suggestions = set()
+
+            def _load_existing_suggestions():
+                try:
+                    cursor.execute(
+                        "SELECT file_id, type, start_line_number FROM "
+                        "codemig_task_directory_file_suggestion")
+                    for fid, tp, sl in cursor.fetchall():
+                        existing_suggestions.add((fid, tp, sl))
+                except (sqlite3.Error, sqlcipher3.dbapi2.Error) as e:
+                    LOGGER.warning(f"[强化扫描] 读取既有建议失败: {e}")
+
+            _load_existing_suggestions()
+
+            # ────── suggestion_class 回写 ──────
+            for item in (scan_data.get('suggestion_class') or []):
+                try:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get('class_type') == 'manual_selection':
+                        continue
+                    rel = _enhscan_rel_from_container(item.get('file_path'))
+                    if not rel:
+                        LOGGER.warning(f"[强化扫描] 跳过非法路径条目: "
+                                       f"{item.get('file_path')}")
+                        continue
+                    solver_type = item.get('solver_type')
+                    if not isinstance(solver_type, int) or \
+                            solver_type not in _ENHSCAN_APPEND_OR_REPLACE:
+                        LOGGER.warning(f"[强化扫描] 跳过未知 solver_type="
+                                       f"{solver_type} 条目: {rel}")
+                        continue
+                    start_line = item.get('start_line')
+                    if not isinstance(start_line, int) or start_line < 1:
+                        LOGGER.warning(f"[强化扫描] 跳过行号非法条目: {rel}")
+                        continue
+                    suggestion = item.get('migration_suggestion')
+                    if not suggestion or not str(suggestion).strip():
+                        continue
+                    end_line = item.get('end_line')
+                    if not isinstance(end_line, int) or end_line < start_line:
+                        end_line = start_line
+
+                    file_id = path_to_file.get(rel)
+                    if file_id is None:
+                        # 文件无 DB 行：仓库里必须真实存在才新建（防幻觉路径）
+                        abs_path = os.path.join(str(repo_path), rel)
+                        if not os.path.isfile(abs_path):
+                            LOGGER.warning(f"[强化扫描] 跳过不存在文件的条目: {rel}")
+                            continue
+                        cursor.execute(
+                            INSERT_FILE_SQL,
+                            (user_id, dir_id, rel, solver_type,
+                             FileSource.CHANGED.value, True))
+                        file_id = cursor.lastrowid
+                        path_to_file[rel] = file_id
+                        LOGGER.info(f"[强化扫描] 新建文件行: {rel} -> file_id={file_id}")
+
+                    dedup_key = (file_id, solver_type, start_line)
+                    if dedup_key in existing_suggestions:
+                        continue
+
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM codemig_task_directory_file_suggestion "
+                        "WHERE file_id = ? AND type = ? AND start_line_number = ?",
+                        (file_id, solver_type, start_line))
+                    if cursor.fetchone()[0] > 0:
+                        existing_suggestions.add(dedup_key)
+                        continue
+
+                    cursor.execute(
+                        INSERT_SUGGESTION_WITH_IGNORE_SQL,
+                        (file_id, solver_type,
+                         _ENHSCAN_APPEND_OR_REPLACE[solver_type],
+                         start_line, end_line, str(suggestion),
+                         CodeTooLong.HAS_SOURCE_CODE.value, '', False))
+                    existing_suggestions.add(dedup_key)
+                    result["added_suggestions"] += 1
+                except (sqlite3.Error, sqlcipher3.dbapi2.Error,
+                        TypeError, ValueError, KeyError) as e:
+                    LOGGER.warning(f"[强化扫描] 跳过字段非法条目: {e}")
+                    continue
+
+            # ────── missing_class 回写 ──────
+            # 既有缺失路径集合（type=2 主表 JOIN existing_architecture）
+            status, missing_rows = query_missing_files_sql(user_name, dir_id)
+            existing_missing = set()
+            if status:
+                for _fid, mpath, _tp in missing_rows:
+                    segs = _repo_rel_segments(mpath)
+                    if segs:
+                        existing_missing.add('/'.join(segs))
+
+            for item in (scan_data.get('missing_class') or []):
+                try:
+                    if not isinstance(item, dict):
+                        continue
+                    rel = _enhscan_rel_from_container(item.get('missing_path'))
+                    if not rel:
+                        LOGGER.warning(f"[强化扫描] 跳过非法缺失路径: "
+                                       f"{item.get('missing_path')}")
+                        continue
+                    if rel in existing_missing:
+                        continue
+                    is_file = bool(item.get('is_file', True))
+                    suggestion = item.get('migration_suggestion') or ''
+
+                    cursor.execute(
+                        INSERT_CHANGED_FILE_SQL,
+                        (user_id, dir_id, rel,
+                         MigrationClass.MISSING_ARCH_FILE.value,
+                         FileSource.MISSING.value, is_file))
+                    parent_file_id = cursor.lastrowid
+
+                    arch_paths = item.get('existing_arch_paths') or []
+                    arch_rels = []
+                    for ap in arch_paths:
+                        arel = _enhscan_rel_from_container(ap)
+                        if arel:
+                            arch_rels.append(arel)
+                    if not arch_rels:
+                        # agent 未提供兄弟架构路径：用自身路径占位，保证
+                        # query_missing_files_sql 的 INNER JOIN 可见
+                        arch_rels = [rel]
+                    if is_file:
+                        arch_data = [(parent_file_id, p) for p in arch_rels]
+                        cursor.executemany(INSERT_EXISTING_ARCHITECTURE_SQL,
+                                           arch_data)
+                    else:
+                        arch_data = [(parent_file_id, p) for p in arch_rels]
+                        cursor.executemany(INSERT_EXISTING_ARCHITECTURE_DIR_SQL,
+                                           arch_data)
+                    existing_missing.add(rel)
+                    result["added_missing"] += 1
+                except (sqlite3.Error, sqlcipher3.dbapi2.Error,
+                        TypeError, ValueError, KeyError) as e:
+                    LOGGER.warning(f"[强化扫描] 跳过非法缺失条目: {e}")
+                    continue
+
+            conn.commit()
+            result["ok"] = True
+            LOGGER.info(f"[强化扫描] 回写完成: user={user_name} dir_id={dir_id} "
+                        f"新增建议 {result['added_suggestions']} 条 / "
+                        f"缺失 {result['added_missing']} 条")
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:  # noqa
+                pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa
+                pass
+        return result
+    except (sqlite3.Error, sqlcipher3.dbapi2.Error, OSError,
+            ValueError, TypeError) as e:
+        LOGGER.error(f"[强化扫描] 回写数据库失败: {e}", exc_info=True)
+        result["fail_reason"] = str(e)
+        return result
 
 
 def _rescan_all_files(user_name, dir_id, file_list):
@@ -5182,21 +5852,43 @@ def query_project_migrate(parameters, request):
             resume=resume_flag,
             named_volume=named_volume,)
         cmd = " ".join(cmd_list) if cmd_list else ""
-        # file_id=0 作为项目级迁移的固定标记，满足 NOT NULL 约束且不与真实文件冲突（真实 file_id >= 1）
-        # v4.x：stage='project_migrate' 阶段标记，前端刷新恢复/历史切换按阶段过滤
-        create_ai_info_to_database(
-            user.user_name, dir_id, 0, request_uuid, str(repo_path), model, cmd,
-            stage='project_migrate')
+        # 强化扫描互斥（反向守卫另一半在 views.py：enhanced_rescan /
+        # rescan 启动前检查 _is_migrate_stage_running）。
+        # 锁的释放绑定到流生命周期（见 _lock_guarded_project_stream 注释），
+        # 不能用 with + return（锁会随 handler 返回提前释放）。
+        if not _try_acquire_migrate_lock(user.user_name, dir_id,
+                                         'project_migrate', request_uuid):
+            held = _is_migrate_stage_running(user.user_name, dir_id)
+            held_label = _MIGRATE_STAGE_LABELS.get(held[0], held[0]) if held else '其他迁移阶段'
+            suggestion = f"「{held_label}」阶段进行中，请等待完成后再启动一键迁移"
+            LOGGER.warning(f"[projectmigrate] 迁移锁被占用: user={user.user_name}, "
+                           f"dir_id={dir_id}, held={held}")
+            return Response(
+                to_line(AiDataStatus.BACKEND_ERROR, suggestion),
+                mimetype='application/json')
+        try:
+            # file_id=0 作为项目级迁移的固定标记，满足 NOT NULL 约束且不与真实文件冲突（真实 file_id >= 1）
+            # v4.x：stage='project_migrate' 阶段标记，前端刷新恢复/历史切换按阶段过滤
+            create_ai_info_to_database(
+                user.user_name, dir_id, 0, request_uuid, str(repo_path), model, cmd,
+                stage='project_migrate')
 
-        _key_prefix = (agent_config.get("api_key") or "")[:3] if agent_config else ""
+            _key_prefix = (agent_config.get("api_key") or "")[:3] if agent_config else ""
 
-        # 6. 流式返回 Agent 响应（使用项目级专用流式生成器，完成后 rescan 全部文件）
-        return Response(
-            generate_project_agent_response(
-                process, user.user_name, dir_id, file_list, request_uuid, start_time,
-                agent_model=model, key_prefix=_key_prefix, before_hash=before_hash,
-            ),
-            mimetype='application/json')
+            # 6. 流式返回 Agent 响应（使用项目级专用流式生成器，完成后 rescan 全部文件；锁随流生命周期释放）
+            return Response(
+                _lock_guarded_project_stream(
+                    generate_project_agent_response(
+                        process, user.user_name, dir_id, file_list, request_uuid, start_time,
+                        agent_model=model, key_prefix=_key_prefix, before_hash=before_hash,
+                    ),
+                    user.user_name, dir_id, request_uuid,
+                ),
+                mimetype='application/json')
+        except Exception:
+            # acquire 之后、返回流之前出错：立即释放锁，避免残留
+            _release_migrate_lock(user.user_name, dir_id, request_uuid)
+            raise
 
     except FileNotFoundError as e:
         save_intermediate_state_on_failure(user.user_name, dir_id, reason='intermediate-error')

@@ -1,7 +1,11 @@
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
+import time
+import uuid
 
 import sqlcipher3
 from flask import Blueprint
@@ -11,11 +15,12 @@ from flask import session
 MODULE_PATH = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 if MODULE_PATH not in sys.path:
     sys.path.append(MODULE_PATH)
-from common.db.SQLOperation import get_conn
+from common.db.SQLOperation import get_conn, db_session_scope, DatabaseException
 from common.public import logger
 from framework.log_manager.operation_constant import OpLogModule, OpLogResult
 from framework.log_manager.operation_log import record_operation_log
 from framework.user_manager.user_db import UserManager
+from plugin.codemig.codemig_dir_manager.models import CodemigDirectoryStorage
 from plugin.codemig.codemig_task_manager.codemig_task import start_task
 from plugin.codemig.codemig_task_manager.request_processor import save_updated_file_with_content, \
     save_project_file_with_content, \
@@ -35,12 +40,18 @@ from plugin.codemig.ai_assistant.query_ai_handler import (
     rollback_project_migrate_handler,
     list_project_migrate_history_handler,
     generate_project_patch_handler,
+    generate_project_agent_response,
     rescan_file,
+    start_enhanced_scan_agent,
+    _apply_enhanced_scan_results,
+    _is_migrate_stage_running,
+    _MIGRATE_STAGE_LABELS,
 )
 from plugin.codemig.codemig_common.codemig_common_utils import (
     query_project_ai_suggestion,
     query_project_ai_history,
     get_database_path,
+    get_codemig_data_path,
     is_ai_task_running,
     FileSource,
 )
@@ -48,6 +59,7 @@ from plugin.codemig.codemig_common.codemig_common_utils import (
 from plugin.codemig.dependence_process.dependence_info import DependenceInfo
 from plugin.codemig.dependence_process.views import query_dependence, query_dependence_summary
 from plugin.codemig.codemig_common.common_lock import task_file_lock
+from common.public.public import get_codemig_data_path
 
 LOGGER = logger.init_log('codemig')
 codemig_task_bp = Blueprint('task', __name__, url_prefix='/task')
@@ -186,6 +198,236 @@ def check_user(user_name):
         return  -1, 'no privilege'
     return 0, None
 
+
+def _validate_dir_id(dir_id):
+    """校验请求体里的 dir_id：必须是正整数（防路径穿越/类型混淆）。
+
+    返回 (ok, dir_id_int or None, err_msg or None)。
+    归属隔离由数据目录 <data>/<user>/<dir_id>/ 的命名空间天然保证
+    （session 里取 user_name，body 传别人的 dir_id 只会拼出自己
+    命名空间下不存在的路径，读不到任何数据）；这里显式拒绝非法
+    类型/值，避免拼出意外路径。
+    """
+    if dir_id is None:
+        return False, None, "missing dir_id"
+    try:
+        dir_id_int = int(dir_id)
+    except (TypeError, ValueError):
+        return False, None, "invalid dir_id"
+    # bool 是 int 子类、float 可隐式截断——显式要求整型语义
+    if isinstance(dir_id, bool) or dir_id_int < 1:
+        return False, None, "invalid dir_id"
+    if isinstance(dir_id, float):
+        return False, None, "invalid dir_id"
+    return True, dir_id_int, None
+
+
+# ─── AI 强化扫描（enhanced scan）状态管理 ───
+# 与 _rescan_states（静态重扫）完全隔离的另一套内存状态，防止两个扫描互相踩踏：
+# { (user_name, dir_id): {status, fail_reason, added_suggestions, added_missing, model} }
+# status: 0=空闲 1=运行中 2=成功 3=失败
+_enhscan_states = {}
+_enhscan_states_lock = threading.Lock()
+
+
+def _is_enhanced_scan_running(user_name, dir_id):
+    key = (user_name, dir_id)
+    with _enhscan_states_lock:
+        st = _enhscan_states.get(key, {})
+        return st.get("status") == 1
+
+
+def _try_mark_enhscan_running(user_name, dir_id):
+    """原子地"检查 + 标记运行中"，成功返回 True，已在运行返回 False。
+
+    与 _try_mark_rescan_running 同理由请求线程同步置位（防 check-then-start 竞态）。
+    """
+    key = (user_name, dir_id)
+    with _enhscan_states_lock:
+        st = _enhscan_states.get(key)
+        if st and st.get("status") == 1:
+            return False
+        _enhscan_states[key] = {
+            "status": 1, "fail_reason": "",
+            "added_suggestions": 0, "added_missing": 0, "model": "",
+        }
+        return True
+
+
+def _get_enhscan_state(user_name, dir_id):
+    key = (user_name, dir_id)
+    with _enhscan_states_lock:
+        st = _enhscan_states.get(key, {
+            "status": 0, "fail_reason": "",
+            "added_suggestions": 0, "added_missing": 0, "model": "",
+        })
+        return dict(st)
+
+
+def _set_enhscan_state(user_name, dir_id, **kwargs):
+    key = (user_name, dir_id)
+    with _enhscan_states_lock:
+        if key not in _enhscan_states:
+            _enhscan_states[key] = {
+                "status": 0, "fail_reason": "",
+                "added_suggestions": 0, "added_missing": 0, "model": "",
+            }
+        _enhscan_states[key].update(kwargs)
+
+
+def _enhscan_log_path(user_name, dir_id):
+    """强化扫描过程日志路径：<data>/<user>/<dir_id>/enhscan_last.log
+
+    与 agent_<uuid>.log（生成器内部临时文件，结束即删）不同，本文件跨任务
+    保留最近一次扫描过程，供 /task/enhanced_rescan_log 轮询读取。
+    """
+    return os.path.join(get_codemig_data_path(), user_name,
+                        str(dir_id), 'enhscan_last.log')
+
+
+class _NullWriter:
+    """日志打开失败时替代 file 对象的空写实现（扫描过程不因日志问题中断）"""
+    def write(self, _data):
+        pass
+
+    def close(self):
+        pass
+
+
+def _read_log_increment(path, offset):
+    """按 offset 增量读日志（字节游标，避开文本流 tell/seek 配对问题）。
+
+    返回 (text, new_offset)。文件不存在或无新内容返回 ('', offset)。
+    """
+    try:
+        size = os.path.getsize(path)
+        if size <= offset:
+            return '', offset
+        with open(path, 'rb') as f:
+            f.seek(offset)
+            raw = f.read()
+        new_offset = offset + len(raw)
+        return raw.decode('utf-8', errors='replace'), new_offset
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        LOGGER.warning(f"[强化扫描] 增量读日志失败: {e}")
+        return '', offset
+
+
+def _do_enhanced_rescan(user_name, user_id, dir_id, model, api_format):
+    """后台执行强化扫描：启动 AI Agent 容器重扫全仓，结束后回写 DB。
+
+    流程（仿 query_project_migrate 去 Response 化 + 静态重扫的线程模式）：
+    1. start_enhanced_scan_agent：重建 scan_result.json → 起容器 → 落库
+       stage='enhanced_scan'；
+    2. for 循环耗尽 generate_project_agent_response 生成器——容器清理 /
+       stage-end marker / _rescan_all_files / update_ai_result 都在生成器
+       finally 块里完成；
+    3. _apply_enhanced_scan_results 把 agent 补充进 scan_result.json 的
+       新条目回写 DB（只增不改不删），过程日志写 enhscan_last.log。
+
+    ★ 整个函数体由最外层 try/except Exception 兜底：线程里任何未预期异常
+      都必须落到 status=3，否则 _enhscan_states 永久停在 status=1，
+      前端只能等 2 小时轮询超时。
+    """
+    try:
+        _do_enhanced_rescan_impl(user_name, user_id, dir_id, model, api_format)
+    except Exception as e:  # noqa: 兜底，不允许线程静默死亡
+        LOGGER.error(f"[强化扫描] 未预期异常: {e}", exc_info=True)
+        _set_enhscan_state(user_name, dir_id, status=3,
+                           fail_reason=f'扫描线程异常: {type(e).__name__}')
+        # 尽力清理可能残留的 agent 容器（process 由 impl 创建，这里拿不到引用，
+        # 靠容器名规则兜底清理本次 request_uuid 对应的容器）
+        try:
+            import re as _re
+            for cname in subprocess.run(["docker", "ps", "--format", "{{.Names}}"],
+                                        capture_output=True, text=True,
+                                        timeout=10).stdout.splitlines():
+                if _re.match(r"docker_[0-9a-f-]{36}", cname):
+                    # 无法精确归属到本次扫描，只清理挂载本 dir 的容器
+                    mounts = subprocess.run(["docker", "inspect", "--format",
+                                             "{{range .Mounts}}{{.Source}} {{end}}", cname],
+                                            capture_output=True, text=True,
+                                            timeout=10).stdout
+                    if f"/{user_name}/{dir_id}/" in mounts:
+                        subprocess.run(["docker", "kill", cname],
+                                       capture_output=True, timeout=10)
+                        LOGGER.warning(f"[强化扫描] 兜底清理残留容器: {cname}")
+        except Exception as cleanup_err:  # noqa
+            LOGGER.warning(f"[强化扫描] 兜底清理容器失败（忽略）: {cleanup_err}")
+
+
+def _do_enhanced_rescan_impl(user_name, user_id, dir_id, model, api_format):
+    """强化扫描主流程（由 _do_enhanced_rescan 包裹调用）。"""
+    log_path = _enhscan_log_path(user_name, dir_id)
+    request_uuid = str(uuid.uuid4())
+    _set_enhscan_state(user_name, dir_id, model=model or '')
+    error, process, file_list, _cmd = start_enhanced_scan_agent(
+        user_name, user_id, dir_id, model, api_format, request_uuid)
+    if error:
+        _set_enhscan_state(user_name, dir_id, status=3,
+                           fail_reason=error.get('msg', '启动 Agent 失败'))
+        LOGGER.error(f"[强化扫描] 启动失败: user={user_name} "
+                     f"dir_id={dir_id} error={error}")
+        return
+
+    agent_failed = False
+    start_time = time.time()
+    gen = generate_project_agent_response(
+        process, user_name, dir_id, file_list, request_uuid,
+        start_time=start_time, agent_model=model, key_prefix='')
+
+    log_f = None
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        log_f = open(log_path, 'w', encoding='utf-8')
+    except OSError as e:
+        LOGGER.warning(f"[强化扫描] 过程日志打开失败（本次扫描不落盘）: {e}")
+
+    try:
+        log_sink = log_f if log_f else _NullWriter()
+        with log_sink:
+            for _chunk in gen:
+                # 生成器 chunk 是 SSE 行（JSON bytes）；只把正文 value 写入
+                # 过程日志，非正文数据块（key_info 等）跳过。
+                try:
+                    data = json.loads(_chunk.decode('utf-8').strip()) \
+                        if isinstance(_chunk, (bytes, bytearray)) else None
+                except (json.JSONDecodeError, UnicodeDecodeError,
+                        AttributeError, OSError):
+                    data = None
+                try:
+                    if data and data.get('status') == 1 and data.get('value') \
+                            and data.get('value') != '</think>':
+                        log_sink.write(data['value'])
+                except OSError as e:
+                    LOGGER.warning(f"[强化扫描] 过程日志写入失败: {e}")
+                except (json.JSONDecodeError, UnicodeDecodeError,
+                        AttributeError) as e:
+                    LOGGER.debug(f"[强化扫描] 忽略非正文数据块: {e}")
+    except (subprocess.SubprocessError, RuntimeError, KeyError,
+            IndexError, AttributeError, StopIteration) as stream_err:
+        agent_failed = True
+        LOGGER.error(f"[强化扫描] Agent 流异常: {stream_err}", exc_info=True)
+
+    if agent_failed:
+        _set_enhscan_state(user_name, dir_id, status=3,
+                           fail_reason=f'Agent 执行异常，详见 agent_{request_uuid}.log')
+        return
+
+    result = _apply_enhanced_scan_results(user_name, dir_id)
+    if result.get('ok'):
+        _set_enhscan_state(
+            user_name, dir_id, status=2,
+            added_suggestions=result.get('added_suggestions', 0),
+            added_missing=result.get('added_missing', 0))
+        LOGGER.info(f"[强化扫描] 完成: user={user_name} dir_id={dir_id} "
+                    f"新增建议 {result.get('added_suggestions', 0)} 条 / "
+                    f"缺失 {result.get('added_missing', 0)} 条")
+    else:
+        _set_enhscan_state(user_name, dir_id, status=3,
+                           fail_reason=result.get('fail_reason') or '回写数据库失败')
+
+
 @codemig_task_bp.route('/create', methods=['POST'])
 def create_and_process():
     LOGGER.info(f"Creating the task for the given directories.")
@@ -210,6 +452,14 @@ def create_and_process():
     if len(upload_file_info_lists) > 1:
         return {"code": -1, "msg": "Only single file can be uploaded."}
     dir_id, zip_name = upload_file_info_lists[0]
+
+    # AI 强化扫描：任务创建成功后自动启动一次（对齐原项目 tool_clean 行为）
+    enhanced_scan = json_body.get("enhanced_scan") == "yes"
+    agent_model = json_body.get("agent_model")
+    api_format = json_body.get("api_format")
+    if enhanced_scan and not agent_model:
+        return {"code": -1, "msg": "缺少AI强化扫描模型"}
+
     if is_scan == "yes":
         dependencies = json_body.get("dependencies")
         if dependencies == "python":
@@ -222,7 +472,25 @@ def create_and_process():
             dep_info.go_config = json_body.get("go_environment")
         else:
             return {"code": -1, "msg": "Unsupported language."}
-    return start_task(user_name, task_name, dir_id, zip_name, dep_info, request)
+    response = start_task(user_name, task_name, dir_id, zip_name, dep_info, request)
+    if response.get("code") == 0 and enhanced_scan:
+        # 强化扫描与迁移三阶段互斥：迁移阶段在跑则跳过自动启动（手动可再触发）
+        if _is_migrate_stage_running(user_name, dir_id) is not None:
+            LOGGER.warning(f"[强化扫描] 自动启动跳过（迁移阶段进行中）: user="
+                           f"{user_name}, dir_id={dir_id}")
+            return response
+        if not _try_mark_enhscan_running(user_name, dir_id):
+            LOGGER.warning(f"[强化扫描] 自动启动失败(已有扫描进行中): user="
+                           f"{user_name}, dir_id={dir_id}")
+            return response
+        threading.Thread(
+            target=_do_enhanced_rescan,
+            args=(user_name, request.user_id, dir_id, agent_model, api_format),
+            daemon=True,
+        ).start()
+        LOGGER.info(f"[强化扫描] 任务创建后自动启动: user={user_name}, "
+                    f"dir_id={dir_id}, model={agent_model}")
+    return response
 
 
 @codemig_task_bp.route('/list', methods=['POST'])
@@ -587,7 +855,9 @@ def save_file_content():
 def delete_task():
     body_data = request.get_json()
     task_id = body_data.get("task_id")
-    return mark_as_deleted(task_id, request)
+    # session user_name 用于删除时同步清理强化扫描过程日志
+    return mark_as_deleted(task_id, request,
+                           user_name=session.get('user_name'))
 
 
 @codemig_task_bp.route('/create_file_or_directory', methods=['POST'])
@@ -847,8 +1117,9 @@ def task_rescan_handler():
     code, msg = check_user(user_name)
     if code != 0:
         return {"code": code, "msg": msg}
-    if not dir_id:
-        return {"code": -1, "msg": "missing dir_id"}
+    ok, dir_id, err = _validate_dir_id(dir_id)
+    if not ok:
+        return {"code": -1, "msg": err}
 
     # ★ 防重入：在请求线程内原子地"检查 + 置 status=1"，堵住 check-then-start 竞态
     #   （若第二个请求在线程启动窗口内到达，_try_mark_rescan_running 会直接拒绝）
@@ -888,8 +1159,9 @@ def task_rescan_status_handler():
     code, msg = check_user(user_name)
     if code != 0:
         return {"code": code, "msg": msg}
-    if not dir_id:
-        return {"code": -1, "msg": "missing dir_id"}
+    ok, dir_id, err = _validate_dir_id(dir_id)
+    if not ok:
+        return {"code": -1, "msg": err}
 
     state = _get_rescan_state(user_name, dir_id)
     return {
@@ -900,3 +1172,140 @@ def task_rescan_status_handler():
         "total": state["total"],
         "fail_reason": state.get("fail_reason", ""),
     }
+
+@codemig_task_bp.route('/enhanced_rescan', methods=['POST'])
+def enhanced_rescan_handler():
+    """手动启动 AI 强化扫描（后台线程执行，前端轮询 enhanced_rescan_status）。
+
+    body: {dir_id, agent_model, api_format}
+    守卫链：静态重扫进行中 → 拒绝；迁移三阶段进行中 → 拒绝（互斥补齐另一半）；
+    已有强化扫描进行中 → 拒绝（check-and-set 原子置位防竞态）。
+    """
+    if 'user_name' not in session:
+        return {"code": -1, "msg": "Unknown user."}
+    user_name = session['user_name']
+    body_data = request.get_json() or {}
+    dir_id = body_data.get("dir_id") or session.get("dir_id")
+    agent_model = body_data.get("agent_model")
+    api_format = body_data.get("api_format")
+    code, msg = check_user(user_name)
+    if code != 0:
+        return {"code": code, "msg": msg}
+    ok, dir_id, err = _validate_dir_id(dir_id)
+    if not ok:
+        return {"code": -1, "msg": err}
+    if not agent_model:
+        return {"code": -1, "msg": "缺少AI强化扫描模型"}
+
+    # 静态重扫进行中：不能并发（两者都会重写建议表）
+    if _is_rescan_running(user_name, dir_id):
+        return {"code": -1, "msg": "静态扫描进行中，请等待完成后再启动AI强化扫描"}
+
+    # 迁移三阶段进行中：两个 Docker 容器 bind mount 同一 repo 会互撞
+    # （git index.lock / git add -A 半成品 / scan_result.json 覆盖）
+    held = _is_migrate_stage_running(user_name, dir_id)
+    if held:
+        held_label = _MIGRATE_STAGE_LABELS.get(held[0], held[0])
+        return {"code": -1,
+                "msg": f"「{held_label}」阶段进行中，请等待完成后再启动AI强化扫描"}
+
+    # 强化扫描自身防重入
+    if not _try_mark_enhscan_running(user_name, dir_id):
+        return {"code": -1, "msg": "已有AI强化扫描进行中"}
+
+    threading.Thread(
+        target=_do_enhanced_rescan,
+        args=(user_name, request.user_id, dir_id, agent_model, api_format),
+        daemon=True,
+    ).start()
+    LOGGER.info(f"[强化扫描] 手动启动: user={user_name}, dir_id={dir_id}, model={agent_model}")
+    return {"code": 0, "msg": "OK"}
+
+
+@codemig_task_bp.route('/enhanced_rescan_status', methods=['POST'])
+def enhanced_rescan_status_handler():
+    """查询强化扫描状态：前端每 5s/10s 轮询一次。
+
+    返回字段：
+      - status: 0=空闲 / 1=运行中 / 2=成功 / 3=失败
+      - added_suggestions: 新增迁移建议条数（status=2 时有效）
+      - added_missing: 新增缺失文件条数（status=2 时有效）
+      - fail_reason: 失败原因（status=3 时非空）
+    """
+    if 'user_name' not in session:
+        return {"code": -1, "msg": "Unknown user."}
+    user_name = session['user_name']
+    body_data = request.get_json() or {}
+    dir_id = body_data.get("dir_id") or session.get("dir_id")
+    code, msg = check_user(user_name)
+    if code != 0:
+        return {"code": code, "msg": msg}
+    ok, dir_id, err = _validate_dir_id(dir_id)
+    if not ok:
+        return {"code": -1, "msg": err}
+
+    # ★ 任务/目录已删除（软删 has_removed=1）：返回错误让前端轮询收尾，
+    #   避免删除任务后在途轮询响应把旧扫描状态/日志渲染进新建任务的抽屉
+    if not _dir_exists(user_name, dir_id):
+        return {"code": -1, "msg": "任务已删除"}
+
+    state = _get_enhscan_state(user_name, dir_id)
+    return {
+        "code": 0,
+        "msg": "OK",
+        "status": state["status"],
+        "added_suggestions": state.get("added_suggestions", 0),
+        "added_missing": state.get("added_missing", 0),
+        "fail_reason": state.get("fail_reason", ""),
+    }
+
+
+def _dir_exists(user_name, dir_id):
+    """目录是否仍有效（未被软删/硬删）。
+
+    软删除只置 codemig_directory_storage.has_removed=1（目录文件保留到
+    permanent_delete），所以必须查 DB 而不是看文件系统。目录不存在（未
+    上传过/硬删后）同样视为无效。查询失败按"存在"处理（不阻塞正常轮询）。
+    """
+    try:
+        with db_session_scope() as session:
+            row = session.query(CodemigDirectoryStorage.has_removed).filter(
+                CodemigDirectoryStorage.dir_id == dir_id
+            ).first()
+            if row is None:
+                # 目录从未存在或已被硬删：只要 enhscan 状态/日志路径存在就无效
+                return False
+            return row[0] == 0
+    except (DatabaseException, OSError, IOError, ValueError) as e:
+        LOGGER.warning(f"_dir_exists 查询失败（按存在处理）: {e}")
+        return True
+
+
+@codemig_task_bp.route('/enhanced_rescan_log', methods=['POST'])
+def enhanced_rescan_log_handler():
+    """增量读取强化扫描过程日志（前端 2s 轮询，渲染到抽屉面板）。
+
+    body: {dir_id, offset}
+    返回: {code, text, offset} — text 是本次新增内容；前端拿 new offset
+    继续轮询。offset 传 0 从头读（打开抽屉时）。
+    """
+    if 'user_name' not in session:
+        return {"code": -1, "msg": "Unknown user."}
+    user_name = session['user_name']
+    body_data = request.get_json() or {}
+    dir_id = body_data.get("dir_id") or session.get("dir_id")
+    code, msg = check_user(user_name)
+    if code != 0:
+        return {"code": code, "msg": msg}
+    ok, dir_id, err = _validate_dir_id(dir_id)
+    if not ok:
+        return {"code": -1, "msg": err}
+    try:
+        offset = int(body_data.get("offset") or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    offset = max(offset, 0)
+
+    text, new_offset = _read_log_increment(_enhscan_log_path(user_name, dir_id),
+                                           offset)
+    return {"code": 0, "msg": "OK", "text": text, "offset": new_offset}

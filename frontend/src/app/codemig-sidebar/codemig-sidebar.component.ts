@@ -4,6 +4,8 @@ import { interval, Subscription } from 'rxjs';
 import { environment } from '../environment/environment';
 import { PlxMessage, PlxModal } from 'paletx';
 import { CodeMigApi } from '../api/codemig-api.service'
+import { SourceCodeMigComponent } from '../source-codemig/source-codemig.component';
+import { CodemigTaskViewComponent } from '../codemig-task-view/codemig-task-view.component';
 
 @Component({
   selector: 'app-codemig-sidebar',
@@ -96,6 +98,13 @@ export class CodemigSidebarComponent {
           console.log("delete",response)
           if (response.code == 0 && response.msg == 'ok'){
             this.plxMessage.success("任务删除成功", "")
+            // ★ 清理被删任务的强化扫描跟踪残留：static 轮询（若还活着）与
+            //   localStorage pending 标记——否则建任务页的旧轮询会继续拉已删
+            //   任务的日志，重建相同项目后抽屉里出现"已删除项目"的 AI 建议
+            localStorage.removeItem(`enhscan_pending_${node.task_id}`);
+            localStorage.removeItem(`rescan_pending_${node.task_id}`);
+            SourceCodeMigComponent.stopAllStaticPolling();
+            CodemigTaskViewComponent.stopAllStaticPolling();
             // 任务删除后回到源码迁移首页
             this.router.navigate(["/codemig/sourcecodemig"]);
             this.tree.doLocation(rootLabel, true);

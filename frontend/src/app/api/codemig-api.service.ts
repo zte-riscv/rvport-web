@@ -475,4 +475,38 @@ export class CodeMigApi{
         const url = "/action/plugin/codemig/task/rescan_status"
         return this.http.post(url, body, options)
     }
+
+    /*
+        ★ AI 强化扫描：手动启动（Docker 内 Agent 重扫全仓，只新增建议条目）
+        对应后端 POST /action/plugin/codemig/task/enhanced_rescan
+          - 输入：{user_name, task_id, dir_id, agent_model, api_format}
+          - 输出：{code, msg}
+    */
+    public enhancedRescanTask(body?: any, options?: any){
+        const url = "/action/plugin/codemig/task/enhanced_rescan"
+        return this.http.post(url, body, options)
+    }
+
+    /*
+        ★ AI 强化扫描：查询状态（前端轮询，5s/次，前 10 次后 10s/次）
+        返回字段：
+          - status: 0=空闲 / 1=运行中 / 2=成功 / 3=失败
+          - added_suggestions: 新增迁移建议条数
+          - added_missing: 新增缺失文件条数
+          - fail_reason: 失败原因
+    */
+    public getEnhancedRescanStatus(body?: any, options?: any){
+        const url = "/action/plugin/codemig/task/enhanced_rescan_status"
+        return this.http.post(url, body, options)
+    }
+
+    /*
+        ★ AI 强化扫描：增量读取过程日志（前端 2s/次轮询渲染到抽屉面板）
+          - 输入：{user_name, task_id, dir_id, offset}
+          - 输出：{code, text, offset}（offset 为新字节游标，前端续传）
+    */
+    public getEnhancedRescanLog(body?: any, options?: any){
+        const url = "/action/plugin/codemig/task/enhanced_rescan_log"
+        return this.http.post(url, body, options)
+    }
 }

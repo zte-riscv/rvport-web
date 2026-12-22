@@ -1,9 +1,21 @@
 <div class="main-container">
   <div class="task-cards-container">
     <div class="task-card">
-      <div class="task-header">
-        <div><strong>任务名：</strong>{{ task_name }}</div>
-        <div><strong>创建时间：</strong>{{ created_time }}</div>
+      <div class="task-header task-banner">
+        <div class="task-header-info">
+          <div><strong>任务名：</strong>{{ task_name }}</div>
+          <div><strong>创建时间：</strong>{{ created_time }}</div>
+        </div>
+        <div class="banner-actions">
+          <button type="button" class="enh-banner-btn"
+                  title="查看 / 回看强化扫描的 AI 建议输出（新建任务时勾选了AI强化扫描才会运行），再次点击收起"
+                  [disabled]="isEnhScanning"
+                  (click)="toggleEnhDrawer()"> 查看扫描过程 </button>
+          <button type="button" class="migrate-banner-btn"
+                  title="进入迁移工作台页面：&#10;跳转到一键迁移视图，AI Agent 按依赖顺序自动迁移整个项目中所有需要适配 RISC-V 的文件（支持汇编/非汇编全类型），迁移过程中可查看实时输出和终止操作。"
+                  [disabled]="isRescanning || isEnhScanning"
+                  (click)="migrateProject()"> 进入一键迁移 </button>
+        </div>
       </div>
       <div class="task-report">
         <div>
@@ -17,8 +29,8 @@
           </button>
         </div>
         <div>
-          <span 
-            class="help-icon" 
+          <span
+            class="help-icon"
             title="应用补丁帮助：&#10;&#10;1. 进入工程目录：&#10;   cd /path/to/project&#10;&#10;2. 应用补丁：&#10;   patch -p2 &lt; patch_file.patch&#10;&#10;"
             style="cursor: help; color: #007bff; font-weight: bold; font-size: 100%;"
             >下载补丁：</span>
@@ -33,30 +45,39 @@
         <div class="rescan-action">
           <span
             class="help-icon"
-            title="重新扫描：&#10;&#10;基于当前任务目录重新触发扫描流程，仅针对 file_source='changed' 的文件重跑 18 种代码识别器 + AC 自动机。&#10;&#10;• 已有的人工选中段（is_manual=1）不会被覆盖。&#10;• AI 生成的旧建议（is_manual=0）会被新结果替换。&#10;• missing / 软件包等非 changed 数据不在本次扫描范围。&#10;• 与单文件保存的 rescan 语义一致。"
+            title="重新扫描：&#10;&#10;基于当前任务目录重新触发扫描流程，二选一：&#10;&#10;• 扫描器扫描：仅针对 file_source='changed' 的文件重跑 18 种代码识别器 + AC 自动机。已有的人工选中段（is_manual=1）不会被覆盖，AI 生成的旧建议（is_manual=0）会被新结果替换；missing / 软件包等非 changed 数据不在扫描范围。&#10;&#10;• AI重新扫描：Docker 内 AI Agent 重扫全仓，只新增建议条目，不覆盖已有数据。"
             style="cursor: help; color: #007bff; font-weight: bold; font-size: 100%;"
           >重新扫描：</span>
           <button
             type="button"
             class="plx-btn plx-btn-xs"
             (click)="rescanTask()"
-            [disabled]="isRescanning"
+            [disabled]="isRescanning || isEnhScanning"
           >
-            {{ isRescanning ? ('扫描中 ' + rescanProcessed + '/' + rescanTotal) : '执行' }}
+            {{ isRescanning ? ('扫描中 ' + rescanProcessed + '/' + rescanTotal) : (isEnhScanning ? '扫描中' : '执行') }}
           </button>
-        </div>
-        <div class="migrate-action">
-          <span
-            class="help-icon migrate-label"
-            title="一键迁移：&#10;按下后，AI Agent 将自动迁移整个项目中所有需要适配 RISC-V 的文件。&#10;Agent 会按照依赖顺序逐个文件迁移，支持汇编/非汇编全类型。&#10;迁移过程中可查看实时输出和终止操作。"
-          >项目迁移：</span>
-          <button
-            type="button"
-            class="plx-btn plx-btn-primary migrate-btn"
-            (click)="migrateProject()"
-          >
-            一键迁移
-          </button>
+          <label class="rescan-mode-label">
+            <input type="radio" class="plx-radio" name="rescanMode" value="scanner"
+                   [(ngModel)]="rescanMode" [disabled]="isRescanning || isEnhScanning">
+            <div class="radio-substitute"></div>
+            <span>扫描器扫描</span>
+          </label>
+          <label class="rescan-mode-label">
+            <input type="radio" class="plx-radio" name="rescanMode" value="ai"
+                   [(ngModel)]="rescanMode" [disabled]="isRescanning || isEnhScanning">
+            <div class="radio-substitute"></div>
+            <span>AI重新扫描</span>
+          </label>
+          <plx-select *ngIf="rescanMode === 'ai'"
+            class="rescan-model-select"
+            title="AI强化扫描使用的 AI 模型"
+            placeholder="选择模型"
+            [(ngModel)]="selectedModel"
+            [ngModelOptions]="{standalone: true}"
+            [options]="modelOptions"
+            (ngModelChange)="onModelChange($event)"
+            [disabled]="isRescanning || isEnhScanning">
+          </plx-select>
         </div>
       </div>
       <div class="task-paths">
@@ -229,5 +250,25 @@
         </plx-tab>
       </ng-container>
     </plx-tabset>
+  </div>
+</div>
+
+<!-- 右侧「AI 建议」抽屉：结构/样式复用迁移页 ai-suggestions-panel -->
+<div class="enh-drawer" [class.open]="showEnhDrawer">
+  <div class="panel-header">
+    <h3 style="font-size: 16px;">AI 建议</h3>
+    <span *ngIf="enhLogStatusLabel()" class="enh-drawer-status" [class.err]="enhStatus === 3">{{ enhLogStatusLabel() }}</span>
+    <button type="button" class="plx-ico-close-16 plx-card-close" (click)="closeEnhDrawer()"></button>
+  </div>
+  <div #enhPanelContent class="panel-content" (scroll)="onEnhPanelScroll()">
+    <div #enhSuggestionMarkdown class="suggestion-content" markdown [data]="enhSuggestion || '（暂无输出，扫描启动后此处将实时显示 AI 分析内容）'"
+         (ready)="onEnhSuggestionRenderReady()"></div>
+    <div *ngIf="isEnhScanning" class="ai-loading-container">
+      <div class="loading-spinner">
+        <div class="dot"></div>
+        <div class="dot"></div>
+        <div class="dot"></div>
+      </div>
+    </div>
   </div>
 </div>

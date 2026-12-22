@@ -393,7 +393,8 @@ def test_resumable_status_all_stages():
     with patch.object(qah, '_resumable_status_for_volume',
                       side_effect=lambda vol: {'available': '_ut_' in vol}):
         out = _resumable_status_all_stages('u', 1)
-    assert set(out) == {'projectmigrate', 'uttest'}
+    # enhancedscan 也用命名卷持久化 pi 会话（强化扫描中断恢复），一并探测
+    assert set(out) == {'projectmigrate', 'uttest', 'enhancedscan'}
     assert out['uttest'] == {'available': True}
 
 

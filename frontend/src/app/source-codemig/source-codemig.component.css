@@ -201,3 +201,253 @@
 .alert-message {
   flex-grow: 1;
 }
+
+/* ═══ AI 强化扫描：模型选择 ═══ */
+.enh-model-select {
+  width: 320px;
+}
+
+/* ═══ AI 强化扫描：中央悬浮提示（对齐原最新版）═══ */
+.enh-scan-float {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1500;
+  pointer-events: none;
+}
+
+.enh-scan-float-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 18px;
+  border: 1px solid #91d5ff;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 16px rgba(0, 21, 41, 0.15);
+  font-size: 14px;
+  color: #0050b3;
+  white-space: nowrap;
+}
+
+.enh-scan-float-card.done {
+  border-color: #b7eb8f;
+  color: #389e0d;
+}
+
+.enh-scan-float-card.err {
+  border-color: #ffa39e;
+  color: #cf1322;
+}
+
+.enh-scan-float-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.enh-scan-float-mark {
+  font-size: 16px;
+  font-weight: bold;
+}
+
+.enh-scan-float-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-left: 14px;
+  border-left: 1px solid #e8e8e8;
+}
+
+.enh-scan-float-close {
+  cursor: pointer;
+  color: #999;
+  font-size: 12px;
+  user-select: none;
+}
+
+.enh-scan-float-close:hover {
+  color: #333;
+}
+
+.enh-scan-link {
+  color: #1890ff;
+  cursor: pointer;
+  text-decoration: underline;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.enh-scan-link:hover {
+  color: #40a9ff;
+}
+
+/* 悬浮提示内的三点动画（复用 bounce keyframes）*/
+.enh-scan-float .loading-spinner {
+  display: flex;
+  align-items: center;
+  margin: 0;
+}
+
+.enh-scan-float .dot {
+  width: 8px;
+  height: 8px;
+  margin: 0 4px;
+  background-color: #0366d6;
+  border-radius: 50%;
+  animation: enh-bounce 1.4s infinite ease-in-out both;
+}
+
+.enh-scan-float .dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.enh-scan-float .dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes enh-bounce {
+  0%, 80%, 100% { transform: scale(0); }
+  40% { transform: scale(1); }
+}
+
+/* ═══ AI 强化扫描：过程输出抽屉 ═══ */
+.enh-drawer {
+  position: fixed;
+  top: 56px;
+  right: 0;
+  bottom: 0;
+  width: 480px;
+  background: #fff;
+  border-left: 1px solid #e8e8e8;
+  box-shadow: -2px 0 8px rgba(0, 0, 0, 0.1);
+  z-index: 1100;
+  display: flex;
+  flex-direction: column;
+}
+
+.enh-drawer .panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e8e8e8;
+}
+
+.enh-drawer-status {
+  font-size: 12px;
+  color: #1677ff;
+  flex: 1;
+  margin-left: 12px;
+}
+
+.enh-drawer-status.err {
+  color: #cf1322;
+}
+
+.enh-drawer .panel-content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 16px;
+}
+
+.enh-drawer .suggestion-content {
+  font-size: 13px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.suggestion-expand-hint {
+  margin-top: 8px;
+  padding: 8px;
+  background: #fafafa;
+  border: 1px dashed #d9d9d9;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #666;
+  text-align: center;
+}
+
+.suggestion-expand-btn {
+  margin-left: 8px;
+  padding: 2px 10px;
+  border: 1px solid #1677ff;
+  color: #1677ff;
+  background: #fff;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.suggestion-expand-btn:hover {
+  background: #e6f4ff;
+}
+
+
+/* ─── 右侧「AI 建议」抽屉（面板主体样式复用迁移页 markdown.css 的
+   panel-header/panel-content/加载动画，这里只做抽屉定位与高度覆盖） ─── */
+.enh-drawer {
+    position: fixed;
+    top: 60px;
+    right: 0;
+    bottom: 0;
+    width: 480px;
+    max-width: 92vw;
+    z-index: 1200;
+    display: flex;
+    flex-direction: column;
+    background: #fff;
+    border-left: 1px solid #e1e4e8;
+    box-shadow: -4px 0 12px rgba(0, 21, 41, 0.12);
+    transform: translateX(100%);
+    transition: transform 0.25s ease;
+}
+
+.enh-drawer.open {
+    transform: translateX(0);
+}
+
+.enh-drawer .panel-header {
+    height: 48px;
+    flex-shrink: 0;
+}
+
+/* 覆盖 markdown.css 的 max-height:78.7vh 硬编码：内容区填满抽屉剩余高度 */
+.enh-drawer .panel-content {
+    max-height: none !important;
+    min-height: 0 !important;
+    flex: 1 1 0 !important;
+    overflow-y: auto !important;
+    margin: 8px;
+}
+
+/* loading 动画：去掉 height:100% + 居中，避免长面板里上下大片空白
+   （与迁移页 .ai-suggestions-panel 同款覆盖） */
+.enh-drawer .ai-loading-container {
+    height: auto !important;
+    justify-content: flex-start !important;
+    padding-top: 8px !important;
+}
+
+.enh-drawer-status {
+    font-size: 12px;
+    font-weight: 400;
+    color: #8c8c8c;
+    margin-right: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.enh-drawer-status.err {
+    color: #f5222d;
+}
+
+/* 复用 markdown.css 的 loading 动画（dots）但缩到悬浮卡内一行高 */
+.enh-scan-float .loading-spinner {
+    display: flex;
+    align-items: center;
+    margin: 0;
+}

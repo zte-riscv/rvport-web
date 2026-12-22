@@ -8,11 +8,59 @@ import { environment } from '../environment/environment';
 import { lastValueFrom } from 'rxjs';
 import { Clipboard } from '@angular/cdk/clipboard';
 import { LogoutService } from '../services/logout.service';
+import { ModelOption, AgentManagementApi } from '../api/agent-management-api.service';
+import { Subscription, interval, tap } from 'rxjs';
+
+// 流式输出中的 think 边界标签：统一剥掉标签本身（与任务页/迁移页同策略）
+const THINK_TAG_VARIANTS = ['<think/>', '</think/>', '<think>', '</think>'] as const;
+
+// AI/Agent 流式输出可能携带裸的 <s>/<strike>/<del> 原始 HTML 标签：未闭合的
+// <s> 会吞掉其后所有兄弟节点。数据层直接剥离（与迁移页同款兜底）。
+const STRIKE_TAGS = ['s', 'strike', 'del'] as const;
+
+const STRIKE_TAG_PATTERNS: ReadonlyArray<{ open: RegExp; close: RegExp }> = STRIKE_TAGS.map(
+  (tag) => ({
+    open: new RegExp(`<${tag}(?![a-zA-Z0-9_-])[^>]*>`, 'g'),
+    close: new RegExp(`</${tag}\\s*>`, 'g'),
+  }),
+);
+
+// 匹配 ``` 围栏行（含前导空白）；块内围栏据此识别
+const FENCE_LINE_RE = /^(\s*)`{3,}/;
+
+/**
+ * <details> 折叠块内的 ``` 围栏行统一加 4 空格缩进（与迁移页同款）：
+ * 裸围栏经 marked 解析会把块后所有内容吞进一个巨型代码块。
+ */
+function sanitizeFencesInDetails(text: string): string {
+  if (!text.includes('<details>') || !text.includes('```')) return text;
+  const out: string[] = [];
+  let inDetails = false;
+  for (const line of text.split('\n')) {
+    const stripped = line.replace(/^[ \t]+/, '');
+    if (stripped.startsWith('<details>')) {
+      inDetails = true;
+      out.push(line);
+      continue;
+    }
+    if (stripped.startsWith('</details>') || stripped.startsWith('</div></details>')) {
+      inDetails = false;
+      out.push(line);
+      continue;
+    }
+    if (inDetails && FENCE_LINE_RE.test(line)) {
+      out.push('    ' + stripped);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 
 @Component({
   selector: 'app-source-codemig',
   templateUrl: './source-codemig.component.html',
-  styleUrl: './source-codemig.component.css',
+  styleUrls: ['./source-codemig.component.css', '../../assets/markdown/markdown.css'],
   standalone: false,
 })
 export class SourceCodeMigComponent{
@@ -52,6 +100,46 @@ export class SourceCodeMigComponent{
   go_install_path_tip: string = '请输入Go解释器的可执行文件路径（如 /usr/bin/go），点击可复制测试样例';
   go_environment_tip: string = '请设置go模块环境变量，多个用 | 分隔（如 ' + this.go_environment_content + '），点击可复制测试样例';
 
+  // ─── AI 强化扫描（enhanced scan）───
+  // 静态扫描完成后自动启动 AI Agent 重扫全仓；enhScanState:
+  // ''（未开始）/ starting（静态扫描完，待启动）/ running / done / err
+  enhScanState: '' | 'starting' | 'running' | 'done' | 'err' = '';
+  showEnhFloat: boolean = false;   // 中央悬浮提示
+  showEnhDrawer: boolean = false;  // 右侧过程输出抽屉
+  enhTaskId: number | null = null;
+  enhDirId: number | null = null;
+  enhStatus: number = 0;
+  enhFailReason: string = '';
+  enhAddedSuggestions: number = 0;
+  enhAddedMissing: number = 0;
+  enhRequestCount: number = 0;
+  enhPollStartTime: number = 0;
+  // 后端 _enhscan_states 是进程内存态，服务重启即丢（status 永远回 0）。
+  // 超过上限（2 小时，与一键迁移阶段超时一致）仍未到终态就强制结束。
+  static readonly ENH_POLL_TIMEOUT_MS = 7200 * 1000;
+  private static enhSubscription: Subscription | null = null;
+  private static enhLogSubscription: Subscription | null = null;
+  // 过程日志渲染（抽屉面板）
+  showEnhDrawer_renderBuffer: string = '';
+  enhRenderTimer: any = null;
+  static readonly ENH_RENDER_LIMIT = 200_000;
+  _enhSuggestion: string = '';
+  enhRenderClipped: boolean = false;
+  enhRenderExpanded: boolean = false;
+  @ViewChild('enhSuggestionMarkdown') enhSuggestionMarkdownRef?: ElementRef<HTMLDivElement>;
+  @ViewChild('enhPanelContent') enhPanelContentRef?: ElementRef<HTMLDivElement>;
+  private enhOpenDetailsAnchors: string[] = [];
+  private enhStreamFollowEnabled: boolean = true;
+  private static enhLogSubscriptionRef: Subscription | null = null;
+  enhLogOffset: number = 0;
+  enhLogText: string = '';
+
+  // 模型选择（强化扫描用）
+  apikeyList: any[] = [];
+  modelOptions: ModelOption[] = [];
+  selectedModel: string = '';
+  selectedApiformat: string = '';
+
 
   constructor(
     private codeMigApi: CodeMigApi,
@@ -61,7 +149,8 @@ export class SourceCodeMigComponent{
     private plxGlobalLoading: PlxGlobalLoadingService,
     private fb: FormBuilder,
     private clipboard: Clipboard,
-    private logoutService: LogoutService
+    private logoutService: LogoutService,
+    private agentApi: AgentManagementApi
   ) {
     this.user_name = localStorage.getItem('user_name');
   }
@@ -82,6 +171,7 @@ export class SourceCodeMigComponent{
       taskName: [''],
       scanDependencies: ['no'],
       dependencies: ['python'],
+      enhancedScan: ['no'],
       // Python 相关配置
       pythonInterpreter: [''],
       pythonImageSource: [''],
@@ -90,6 +180,7 @@ export class SourceCodeMigComponent{
       goEnvironment: [''],
     }, { validators: this.dependenciesRequiredValidator() });
 
+    this.loadModelOptions();
     this.codeMigApi.queryInitConfiguration({'user_name': this.user_name}).subscribe({
       next: (response: any) => {
         console.log(response)
@@ -109,6 +200,401 @@ export class SourceCodeMigComponent{
     });
   }
 
+  ngOnDestroy() {
+    // 清理渲染定时器与轮询订阅（切页销毁组件时）
+    if (this.enhRenderTimer !== null) {
+      clearTimeout(this.enhRenderTimer);
+      this.enhRenderTimer = null;
+    }
+    if (SourceCodeMigComponent.enhLogSubscription) {
+      SourceCodeMigComponent.enhLogSubscription.unsubscribe();
+      SourceCodeMigComponent.enhLogSubscription = null;
+    }
+    // enhSubscription 故意不退订：轮询闭包 + 完成跳转需在切页后继续工作，
+    // 终态/超时时 finishEnhScan 会自行清理（与任务页 rescan 轮询同款策略）。
+  }
+
+  /** 登出时统一停止所有 static 轮询（由 LogoutService 调用） */
+  static stopAllStaticPolling() {
+    if (SourceCodeMigComponent.enhSubscription) {
+      SourceCodeMigComponent.enhSubscription.unsubscribe();
+      SourceCodeMigComponent.enhSubscription = null;
+    }
+    if (SourceCodeMigComponent.enhLogSubscription) {
+      SourceCodeMigComponent.enhLogSubscription.unsubscribe();
+      SourceCodeMigComponent.enhLogSubscription = null;
+    }
+  }
+
+  // ─── 模型选择（强化扫描用）───
+  async loadModelOptions() {
+    try {
+      this.apikeyList = await this.agentApi.getSavedKeyByModel();
+      this.modelOptions = this.agentApi.extractUniqueModels(
+        this.apikeyList || [], this.user_name,
+        localStorage.getItem('userRole') === 'admin');
+      // 强化扫描必须用真实模型（基础模型占位已下线，过滤兜底）
+      this.modelOptions = this.modelOptions.filter(opt => opt.value !== 'BASE_MODEL');
+      this.selectedModel = this.agentApi.selectedModel;
+      this.selectedApiformat = this.agentApi.selectedApiformat;
+    } catch (e) {
+      console.log('Load model options failed: ', e);
+    }
+  }
+
+  onModelChange(model: string) {
+    const opt = this.modelOptions.find(o => o.value === model);
+    this.selectedApiformat = opt?.api_format || '';
+  }
+
+  // ─── AI 强化扫描：悬浮提示文案 ───
+  enhScanBannerText(): string {
+    if (this.enhScanState === 'starting') return '静态扫描完成，正在启动 AI 强化扫描...';
+    if (this.enhScanState === 'running') return 'AI 强化扫描进行中...';
+    if (this.enhScanState === 'done') {
+      return `AI 强化扫描完成：新增迁移建议 ${this.enhAddedSuggestions} 条、缺失文件 ${this.enhAddedMissing} 条`;
+    }
+    if (this.enhScanState === 'err') {
+      return `AI 强化扫描失败：${this.enhFailReason || '未知原因'}`;
+    }
+    return '';
+  }
+
+  dismissEnhFloat() {
+    this.showEnhFloat = false;
+  }
+
+  enhLogStatusLabel(): string {
+    if (this.enhScanState === 'starting' || this.enhScanState === 'running') return '扫描中...';
+    if (this.enhStatus === 2) {
+      return `已完成（新增建议 ${this.enhAddedSuggestions} 条 / 缺失 ${this.enhAddedMissing} 条）`;
+    }
+    if (this.enhStatus === 3) return `失败：${this.enhFailReason || '未知原因'}`;
+    return '';
+  }
+
+  // ─── AI 强化扫描：状态轮询（5s×10 次 → 10s，超时 2 小时兜底）───
+  startPollEnhStatus() {
+    this.enhRequestCount = 0;
+    this.enhPollStartTime = Date.now();
+    localStorage.setItem(this.enhPendingKey(), '1');
+    if (SourceCodeMigComponent.enhSubscription) {
+      SourceCodeMigComponent.enhSubscription.unsubscribe();
+    }
+    const tick = () => {
+      // localStorage 标记被清（finishEnhScan 已收尾）：停止轮询
+      if (localStorage.getItem(this.enhPendingKey()) === null) {
+        this.stopEnhTracking();
+        return;
+      }
+      // 兜底：超时仍未到终态（典型场景：扫描中途后端重启，内存态丢失）
+      if (Date.now() - this.enhPollStartTime > SourceCodeMigComponent.ENH_POLL_TIMEOUT_MS) {
+        this.finishEnhScan(false, '强化扫描状态查询超时（可能后端已重启）');
+        return;
+      }
+      this.queryEnhStatus();
+      this.enhRequestCount++;
+      if (this.enhRequestCount === 10) {
+        SourceCodeMigComponent.enhSubscription!.unsubscribe();
+        SourceCodeMigComponent.enhSubscription = interval(10000).subscribe(tick);
+      }
+    };
+    SourceCodeMigComponent.enhSubscription = interval(5000).pipe(tap(tick)).subscribe();
+  }
+
+  stopEnhTracking() {
+    if (SourceCodeMigComponent.enhSubscription) {
+      SourceCodeMigComponent.enhSubscription.unsubscribe();
+      SourceCodeMigComponent.enhSubscription = null;
+    }
+    this.stopEnhLogPolling();
+  }
+
+  enhPendingKey(): string {
+    // 与任务页 checkEnhancedOnEnter 的接管标记共用同一 key 空间：
+    // 任务页发现该键即接管轮询，本页轮询 tick 发现键消失即静默让位。
+    return `enhscan_pending_${this.enhTaskId}`;
+  }
+
+  queryEnhStatus() {
+    // 建任务页场景：dir_id 需先通过任务数据拿到（enhDirId 为 null 时先查 files）
+    if (this.enhDirId == null) {
+      if (this.enhTaskId == null) return;
+      this.codeMigApi.getTaskFiles({user_name: this.user_name, task_id: this.enhTaskId}).subscribe({
+        next: (res: any) => {
+          const files = Array.isArray(res?.data?.files) ? res.data.files : [];
+          const first = files.length > 0 ? files[0] : null;
+          if (Array.isArray(first) && first[2] != null) {
+            this.enhDirId = first[2];
+            this.queryEnhStatus();
+          }
+        }
+      });
+      return;
+    }
+    const body = {user_name: this.user_name, task_id: this.enhTaskId, dir_id: this.enhDirId};
+    this.codeMigApi.getEnhancedRescanStatus(body).subscribe({
+      next: (res: any) => {
+        if (res.code != 0) {
+          this.finishEnhScan(false, res.msg || '查询失败');
+          return;
+        }
+        this.enhStatus = res.status;
+        this.enhFailReason = res.fail_reason || '';
+        this.enhAddedSuggestions = res.added_suggestions || 0;
+        this.enhAddedMissing = res.added_missing || 0;
+        if (res.status == 1) {
+          if (this.enhScanState !== 'running') {
+            this.enhScanState = 'running';
+            this.openEnhDrawer();
+            this.startEnhLogPolling();
+          }
+        } else if (res.status == 2) {
+          this.finishEnhScan(true);
+        } else if (res.status == 3) {
+          this.finishEnhScan(false, this.enhFailReason || '后端强化扫描失败');
+        }
+      },
+      error: () => this.finishEnhScan(false, '网络错误'),
+    });
+  }
+
+  finishEnhScan(ok: boolean, reason: string = '') {
+    this.stopEnhTracking();
+    localStorage.removeItem(this.enhPendingKey());
+    this.enhScanState = ok ? 'done' : 'err';
+    this.enhStatus = ok ? 2 : 3;
+    if (!ok) this.enhFailReason = reason;
+    this.fetchEnhLog();
+    if (ok) {
+      this.plxMessage.success(
+        `AI 强化扫描完成：新增迁移建议 ${this.enhAddedSuggestions} 条、缺失文件 ${this.enhAddedMissing} 条`, '');
+      // 完成后跳转到任务列表页（对齐原项目：用户在任务详情查看新增建议）
+      setTimeout(() => {
+        this.router.navigate(['/codemig/task'],
+          { queryParams: { task_id: this.enhTaskId } });
+      }, 1500);
+    } else {
+      this.plxMessage.error(`AI 强化扫描失败：${reason}`, '');
+    }
+  }
+
+  // ── 右侧「AI 建议」抽屉 ──
+  openEnhDrawer() {
+    this.showEnhDrawer = true;
+    this.enhLogText = '';
+    this.enhLogOffset = 0;
+    this.showEnhDrawer_renderBuffer = '';
+    this._enhSuggestion = '';
+    this.fetchEnhLog();
+    if (this.enhScanState !== 'starting' && this.enhScanState !== 'running') {
+      // 回看模式：没有轮询驱动，稍等首帧后补拉一次
+      setTimeout(() => this.fetchEnhLog(), 300);
+    } else if (SourceCodeMigComponent.enhLogSubscription === null) {
+      // 扫描中重新打开抽屉：恢复 2s 日志轮询
+      this.startEnhLogPolling();
+    }
+  }
+
+  closeEnhDrawer() {
+    this.showEnhDrawer = false;
+    this.stopEnhLogPolling();
+  }
+
+  /** 悬浮卡「查看AI建议 / 收起建议」链接：真正的开/关切换。 */
+  toggleEnhDrawer() {
+    if (this.showEnhDrawer) {
+      this.closeEnhDrawer();
+    } else {
+      this.openEnhDrawer();
+    }
+  }
+
+  startEnhLogPolling() {
+    this.stopEnhLogPolling();
+    SourceCodeMigComponent.enhLogSubscription = interval(2000).subscribe(() => this.fetchEnhLog());
+  }
+
+  stopEnhLogPolling() {
+    if (SourceCodeMigComponent.enhLogSubscription) {
+      SourceCodeMigComponent.enhLogSubscription.unsubscribe();
+      SourceCodeMigComponent.enhLogSubscription = null;
+    }
+  }
+
+  fetchEnhLog() {
+    if (this.enhDirId == null) return;
+    const body = {
+      user_name: this.user_name, task_id: this.enhTaskId,
+      dir_id: this.enhDirId, offset: this.enhLogOffset,
+    };
+    this.codeMigApi.getEnhancedRescanLog(body).subscribe({
+      next: (res: any) => {
+        if (res.code != 0 || !res.text) return;
+        this.appendEnhStreamText(res.text);
+        this.enhLogOffset = res.offset;
+      }
+    });
+  }
+
+  /** 流式文本入渲染管线：追加到原始累计文本（400k 截尾）→ 重过滤正文 →
+   * 入 buffer → 200ms 防抖整体刷入 enhSuggestion（与迁移页同节拍）。 */
+  private appendEnhStreamText(text: string) {
+    for (const tag of THINK_TAG_VARIANTS) {
+      text = text.split(tag).join('');
+    }
+    let combined = this.enhLogText + text;
+    if (combined.length > 400_000) {
+      combined = combined.slice(-300_000);
+    }
+    this.enhLogText = combined;
+    // 全量重过滤：流式截断的不完整 <details> 块在闭合后重放全文即恢复
+    this.showEnhDrawer_renderBuffer = this.filterEnhBodyText(this.enhLogText);
+    // 渲染节流：200ms 一次，避免高频整块 markdown 重渲染
+    if (this.enhRenderTimer === null) {
+      this.enhRenderTimer = setTimeout(() => {
+        this.enhRenderTimer = null;
+        if (this.showEnhDrawer) {
+          this.enhSuggestion = this.showEnhDrawer_renderBuffer;
+        }
+      }, 200);
+    }
+  }
+
+  /** 轻量清噪（与迁移页语义一致，<details> 折叠块保留由 markdown 渲染成
+   * 思考/工具过程卡片）：剥 think 标签变体、运行环境摘要块、孤立 `---`。 */
+  private filterEnhBodyText(text: string): string {
+    const out: string[] = [];
+    let inEnvBlock = false;
+    for (const line of text.split('\n')) {
+      const stripped = line.trim();
+      // 运行环境摘要块（`**🚀 运行环境**` 起到 `---`）是会话元信息噪声
+      if (!inEnvBlock && stripped.startsWith('**🚀 运行环境**')) { inEnvBlock = true; continue; }
+      if (inEnvBlock) {
+        if (stripped === '---') { inEnvBlock = false; }
+        continue;
+      }
+      // 孤立分隔线（摘要块前后残留的骨架）不展示
+      if (stripped === '---') { continue; }
+      out.push(line);
+    }
+    // 剥 think 标签变体（含流开头引导帧）
+    let result = out.join('\n');
+    for (const tag of THINK_TAG_VARIANTS) {
+      result = result.split(tag).join('');
+    }
+    return result;
+  }
+
+  /** 抽屉渲染文本：截断时附提示（与迁移页 suggestion getter/setter 同款） */
+  get enhSuggestion(): string {
+    if (!this.enhRenderClipped || this.enhRenderExpanded) {
+      return this._enhSuggestion;
+    }
+    const limit = SourceCodeMigComponent.ENH_RENDER_LIMIT;
+    const omitted = this._enhSuggestion.length - limit;
+    return (
+      this._enhSuggestion.slice(0, limit) +
+      `\n\n…（内容过长已截断，省略 ${omitted} 字符；完整长度 ${this._enhSuggestion.length} 字符）`
+    );
+  }
+
+  set enhSuggestion(value: string) {
+    // 重渲染前快照当前已展开的 <details>（innerHTML 整块替换后即丢失）
+    this.snapshotEnhOpenDetails();
+    const cleaned = typeof value === 'string'
+      ? sanitizeFencesInDetails(
+          this.stripStrikeTags(this.cleanEnhSuggestionForRender(value)))
+      : value;
+    this._enhSuggestion = cleaned;
+    this.enhRenderClipped =
+      cleaned.length > SourceCodeMigComponent.ENH_RENDER_LIMIT;
+    if (!this.enhRenderClipped) {
+      this.enhRenderExpanded = false;
+    }
+  }
+
+  /** 移除独立成行的 "<div>" 噪声行 */
+  private cleanEnhSuggestionForRender(text: string): string {
+    if (!text || !text.includes('<div>')) return text;
+    return text
+      .split('\n')
+      .filter(line => line.trim() !== '<div>')
+      .join('\n');
+  }
+
+  private stripStrikeTags(text: string): string {
+    if (!text) return text;
+    let has = false;
+    const patterns: { open: RegExp; close: RegExp }[] = ['s', 'strike', 'del'].map(tag => ({
+      open: new RegExp(`<${tag}(?![a-zA-Z0-9_-])[^>]*>`, 'g'),
+      close: new RegExp(`</${tag}\\s*>`, 'g'),
+    }));
+    for (const { open, close } of patterns) {
+      open.lastIndex = 0; close.lastIndex = 0;
+      if (open.test(text) || close.test(text)) { has = true; break; }
+    }
+    if (!has) return text;
+    let result = text;
+    for (const { open, close } of patterns) {
+      open.lastIndex = 0; close.lastIndex = 0;
+      result = result.replace(open, '').replace(close, '');
+    }
+    return result;
+  }
+
+  /** 收集已展开 <details> 锚点（流式重渲染后回放展开态） */
+  private snapshotEnhOpenDetails(): void {
+    const host = this.enhSuggestionMarkdownRef?.nativeElement;
+    if (!host) return;
+    const list = host.querySelectorAll<HTMLDetailsElement>('details');
+    if (list.length === 0) { this.enhOpenDetailsAnchors = []; return; }
+    const seen = new Map<string, number>();
+    const anchors: string[] = [];
+    list.forEach((el) => {
+      const summary = (el.querySelector('summary')?.textContent || '').trim();
+      if (!el.open || !summary) return;
+      const occur = seen.get(summary) || 0;
+      seen.set(summary, occur + 1);
+      anchors.push(`${occur}|${summary}`);
+    });
+    this.enhOpenDetailsAnchors = anchors;
+  }
+
+  onEnhSuggestionRenderReady(): void {
+    if (this.enhOpenDetailsAnchors.length === 0) {
+      this.followEnhOutput();
+      return;
+    }
+    const host = this.enhSuggestionMarkdownRef?.nativeElement;
+    if (!host) return;
+    const wanted = new Set(this.enhOpenDetailsAnchors);
+    const seen = new Map<string, number>();
+    host.querySelectorAll<HTMLDetailsElement>('details').forEach((el) => {
+      const summary = (el.querySelector('summary')?.textContent || '').trim();
+      if (!summary) return;
+      const occur = seen.get(summary) || 0;
+      seen.set(summary, occur + 1);
+      if (wanted.has(`${occur}|${summary}`)) el.open = true;
+    });
+    this.followEnhOutput();
+  }
+
+  onEnhPanelScroll(): void {
+    const el = this.enhPanelContentRef?.nativeElement;
+    if (!el) return;
+    this.enhStreamFollowEnabled =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+  }
+
+  private followEnhOutput(): void {
+    if (this.enhScanState !== 'running' && this.enhScanState !== 'starting') return;
+    if (!this.enhStreamFollowEnabled) return;
+    const el = this.enhPanelContentRef?.nativeElement;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }
+
   // 自定义校验规则
   dependenciesRequiredValidator(): ValidatorFn {
     return (formGroup: AbstractControl): ValidationErrors | null => {
@@ -122,6 +608,7 @@ export class SourceCodeMigComponent{
       const dependencies = getValidatedValue('dependencies');
       const pythonInterpreter = getValidatedValue('pythonInterpreter');
       const goInstallPath = getValidatedValue('goInstallPath');
+      const enhancedScan = getValidatedValue('enhancedScan');
       if (!taskName || taskName.trim() === ''){
         return { taskNameRequired: true };
       }
@@ -130,6 +617,9 @@ export class SourceCodeMigComponent{
       }
       if (scanDependencies === 'yes' && dependencies === 'go' && goInstallPath.trim() === ''){
         return { goInstallPathRequired: true };
+      }
+      if (enhancedScan === 'yes' && !this.selectedModel){
+        return { enhModelRequired: true };
       }
       return null; // 验证通过
     };
@@ -266,7 +756,12 @@ export class SourceCodeMigComponent{
   }
 
   submit(){
-    // 新增响应式表单校验功能
+    // ★ 先强制重跑一次表单校验再判定 invalid。
+    //   原因：selectedModel 是组件属性（plx-select standalone ngModel），不在 formGroup
+    //   的任何 control 里——用户选模型不会触发 form 校验重跑，invalid 会停留在选模型
+    //   之前的缓存值（enhModelRequired），导致"明明选了模型还提示请选择模型"。
+    //   提交前 updateValueAndValidity 让 group validator 读到最新的 this.selectedModel。
+    this.uploadForm.updateValueAndValidity();
     if (this.uploadForm.invalid) {
       if (this.uploadForm.hasError('taskNameRequired')) {
         this.plxMessage.warning('任务名称不能为空', "");
@@ -274,6 +769,8 @@ export class SourceCodeMigComponent{
         this.plxMessage.warning('Python解释器不能为空', "");
       } else if (this.uploadForm.hasError('goInstallPathRequired')) {
         this.plxMessage.warning('Go安装路径不能为空', "");
+      } else if (this.uploadForm.hasError('enhModelRequired')) {
+        this.plxMessage.warning('请选择AI强化扫描模型', "");
       } else {
         this.plxMessage.warning('请补充完整信息...', "");
       }
@@ -314,13 +811,39 @@ export class SourceCodeMigComponent{
     }else{
       body.scan_dependencies = formValue.scanDependencies
     }
+    // AI 强化扫描：任务创建成功后由后端自动启动
+    if (formValue.enhancedScan == 'yes'){
+      body.enhanced_scan = 'yes';
+      body.agent_model = this.selectedModel;
+      body.api_format = this.selectedApiformat;
+    }else{
+      body.enhanced_scan = 'no';
+    }
     this.codeMigApi.createMigTask(body).subscribe({
       next: (response: any) => {
         // 停止进度更新，任务完成时设置为100%
         this.stopLoadingProgress(true);
         if (response.code == 0){
-          this.plxMessage.success('创建成功', "")
-          this.router.navigate(['/codemig/task'], { queryParams: { task_id: response.task_id } });
+          if (!response.task_id) {
+            this.plxMessage.error('任务创建异常：未返回任务 ID，请重试', "");
+            this.plxGlobalLoading.close();
+            return;
+          }
+          if (formValue.enhancedScan == 'yes') {
+            // 强化扫描路径：不立即跳转，打开抽屉跟踪扫描进度
+            this.plxMessage.success('任务创建成功，AI强化扫描进行中...', "");
+            this.enhScanState = 'starting';
+            this.showEnhFloat = true;
+            this.enhTaskId = response.task_id;
+            // ★ 优先用 create 响应里的 dir_id：静态扫描 0 问题的新任务 files 为空，
+            //   反查 files 拿不到 dir_id 会导致扫描中状态/日志轮询全部空转（抽屉无输出）
+            this.enhDirId = (response.dir_id != null) ? response.dir_id : null;
+            this.openEnhDrawer();
+            this.startPollEnhStatus();
+          } else {
+            this.plxMessage.success('创建成功', "");
+            this.router.navigate(['/codemig/task'], { queryParams: { task_id: response.task_id } });
+          }
         }
         this.plxGlobalLoading.close()
       },
