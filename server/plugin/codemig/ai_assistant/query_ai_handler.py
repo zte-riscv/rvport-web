@@ -5474,7 +5474,11 @@ def _apply_enhanced_scan_results(user_name, dir_id):
                             continue
                         cursor.execute(
                             INSERT_FILE_SQL,
-                            (user_id, dir_id, rel, solver_type,
+                            (user_id, dir_id,
+                             # 与静态扫描一致存绝对路径（repo_path/rel），
+                             # 避免相对路径行与 files/generated 清单比对失效
+                             os.path.join(str(repo_path), rel),
+                             solver_type,
                              FileSource.CHANGED.value, True))
                         file_id = cursor.lastrowid
                         path_to_file[rel] = file_id
@@ -5531,7 +5535,11 @@ def _apply_enhanced_scan_results(user_name, dir_id):
 
                     cursor.execute(
                         INSERT_CHANGED_FILE_SQL,
-                        (user_id, dir_id, rel,
+                        (user_id, dir_id,
+                         # 与静态扫描一致存绝对路径（repo_path/rel）——
+                         # 相对路径会导致 extra_files 的 missing/generated
+                         # 同路径比对失效，迁移完成后"缺失文件"仍显示
+                         os.path.join(str(repo_path), rel),
                          MigrationClass.MISSING_ARCH_FILE.value,
                          FileSource.MISSING.value, is_file))
                     parent_file_id = cursor.lastrowid

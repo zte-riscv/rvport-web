@@ -1210,16 +1210,22 @@ def _repo_rel_segments(file_path):
     """
     取 DB 存储路径的 repo 相对路径段。
 
-    兼容两种存储格式：绝对路径（.../data/codemig/<user>/<dir_id>/changed/xxx）
-    与相对路径（./<user>/<dir_id>/changed/xxx）。'changed' 是 repo 根目录名，
-    其后的段才是 repo 内相对路径；取不到时返回空列表。
+    兼容三种存储格式：绝对路径（.../data/codemig/<user>/<dir_id>/changed/xxx）、
+    相对路径（./<user>/<dir_id>/changed/xxx）与强化扫描历史遗留的裸相对路径
+    （pmull/xxx.S，无 changed 前缀——按已相对处理）。'changed' 是 repo 根
+    目录名，其后的段才是 repo 内相对路径；取不到且路径不以 '.' 开头时按
+    原样返回（裸相对路径）。
     """
-    parts = [p for p in str(file_path).replace('\\', '/').split('/') if p]
+    parts = [p for p in str(file_path).replace('\\', '/').split('/') if p and p != '.']
     try:
         changed_at = len(parts) - 1 - parts[::-1].index('changed')
+        return parts[changed_at + 1:]
     except ValueError:
+        # 无 'changed' 段：裸相对路径（如强化扫描回写的 pmull/xxx.S）
+        # 按"已是 repo 相对路径"处理；绝对路径（/开头）则返回空
+        if parts and not str(file_path).startswith('/'):
+            return parts
         return []
-    return parts[changed_at + 1:]
 
 
 def _generated_file_is_shown(file_path):
@@ -1272,6 +1278,11 @@ def query_project_migrate_extra_files(user_name, dir_id):
     generated_files = []
     for file_id, file_path, is_file in generated_rows:
         generated_paths.add(str(file_path))
+        # 兼容历史相对路径行：同时记录 repo 相对路径段形式，
+        # missing 行（可能为绝对或相对路径）转成同形态后比对
+        segs = _repo_rel_segments(file_path)
+        if segs:
+            generated_paths.add('/'.join(segs))
         if not is_file:
             continue  # generated 目录行（父目录链路）不进清单
         if not _generated_file_is_shown(file_path):
@@ -1288,8 +1299,12 @@ def query_project_migrate_extra_files(user_name, dir_id):
         return {"code": -1, "msg": "Database Error!"}
     missing_files = []
     for file_id, file_path, _miss_type in missing_rows:
-        # 已有同路径生成文件 → 缺失已了结（补齐或确认不需要），不显示
+        # 已有同路径生成文件 → 缺失已了结（补齐或确认不需要），不显示。
+        # 两种路径形态都比对：绝对路径原样、相对路径转 repo 相对段。
         if str(file_path) in generated_paths:
+            continue
+        mseg = _repo_rel_segments(file_path)
+        if mseg and '/'.join(mseg) in generated_paths:
             continue
         missing_files.append({
             "file_id": file_id,
